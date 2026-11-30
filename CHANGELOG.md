@@ -5,6 +5,33 @@ All notable changes to **Fluxgate** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+Application Git tags (for example `v0.2.1`) and the Helm chart version are maintained independently. The latest published chart on GHCR is **0.3.1** (`appVersion` `0.3.0`) and is not bound to the `v0.2.1` application/binary tag.
+
+## [Unreleased]
+
+Changes merged to `main` after `[0.2.1]`. This section is not a formal `v0.3.0` application release; `Cargo.toml` on `main` remains `0.2.1`.
+
+### Added
+- **Phase H1 `hybrid_proxy`, strict Vault KV boundary, and standalone Helm chart** (#9):
+  - Added `https://` upstream target resolution with TLS SNI + ALPN `H2H1`, automatic `Host` rewrite, and `X-Forwarded-Host`.
+  - Added `hybrid_proxy` proportional routing with lock-free round-robin and deterministic FNV-1a `sticky_key` bucketing (`header(...)`, `client_ip`, `path`), plus single-hop connection failover on safe methods to `role fallback`.
+  - Enforced a strict Vault KV boundary: Vault KV is used only for sensitive credentials; routing rules and proportional weights stay in GitOps (`Fluxgatefile` / Helm `ConfigMap`). Weight changes are picked up by the existing 5-second file-hash watcher and applied via `ArcSwap` without a process restart. `{vault.*}` placeholders are rejected in `weight`.
+  - Added a standalone Helm chart under `charts/fluxgate/` (chart version `0.3.0`, `appVersion` `0.3.0`) for an independent `HelmRelease` alongside `traefik-ingress`, including an opt-in `traefikExtension` (`TraefikService` failover and `IngressRoute`).
+  - Added a multi-stage `Dockerfile` and extended CI to lint/render the chart and publish the container image plus OCI Helm chart to GHCR on `main`.
+
+### Changed
+- **CI multi-arch image assembly and ESO API default** (#10):
+  - Added `Dockerfile.release` so multi-arch (`linux/amd64`, `linux/arm64`) images are assembled from native `build` artifacts instead of compiling under QEMU.
+  - Defaulted `externalSecret.apiVersion` in the Helm chart to `external-secrets.io/v1`.
+
+### Fixed
+- **Helm chart 0.3.1 TraefikService healthCheck on ClusterIP services** (#11):
+  - Traefik v3 KubernetesCRD rejects `spec.failover.service.healthCheck` on ClusterIP services. `healthCheck` is now gated behind `traefikExtension.healthCheck.enabled` and defaults to `false` (pod readiness already removes unready endpoints; Traefik still fails over on 502-504 / connection errors). Chart version bumped to `0.3.1` (`appVersion` remains `0.3.0`).
+
+### Documentation
+- Added the Fluxgate v0.3.0 Swarm Grouping Mode architecture plan and follow-on roadmap design docs: Vault KV DNS GTM and `conf.d/Swarm-Grouping-Mode.conf` drop-in (#6), ExternalDNS auto-registration (#7), and `admin.sock` runtime weight scheduling (#8), starting from #5.
+- Planned Phase H2 (`daily_budget`, `fallback_on_status`, and related semantic fallback) and Phase H3 items described in those docs are **not** implemented or running on `main`.
+
 ## [0.2.1] - 2026-11-25
 
 ### Changed & Added
