@@ -9,13 +9,13 @@ pub fn is_enabled() -> bool {
 }
 
 fn env_truthy(key: &str) -> Option<bool> {
-    std::env::var(key).ok().and_then(|v| {
-        match v.trim().to_ascii_lowercase().as_str() {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => Some(true),
             "0" | "false" | "no" | "off" => Some(false),
             _ => None,
-        }
-    })
+        })
 }
 
 fn first_non_empty(keys: &[&str]) -> Option<String> {
@@ -34,7 +34,9 @@ fn resolve_runtime_enabled() -> bool {
     if env_truthy("OTEL_SDK_DISABLED") == Some(true) {
         return false;
     }
-    if let Some(flag) = env_truthy("FLUXGATE_APM_ENABLED").or_else(|| env_truthy("DD_TRACE_ENABLED")) {
+    if let Some(flag) =
+        env_truthy("FLUXGATE_APM_ENABLED").or_else(|| env_truthy("DD_TRACE_ENABLED"))
+    {
         if !flag {
             return false;
         }
