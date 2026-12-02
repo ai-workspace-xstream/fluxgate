@@ -215,6 +215,7 @@ impl BackgroundService for ConfigReloadService {
                         "Received SIGHUP, reloading configuration from {}",
                         self.config_path.display()
                     );
+                    fluxgate::telemetry::reload_from_env();
                     self.apply_reload("sighup", &mut last_hash);
                 }
                 _ = watch_tick.tick() => {
@@ -462,6 +463,7 @@ fn main() {
             };
 
             init_logging(&cfg.global.log_level);
+            let _telemetry_guard = fluxgate::telemetry::init_from_env();
             tracing::info!(
                 "Starting fluxgate v{} with {} site block(s)",
                 env!("CARGO_PKG_VERSION"),

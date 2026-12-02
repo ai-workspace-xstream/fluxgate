@@ -11,7 +11,12 @@ COPY src ./src
 COPY tests ./tests
 COPY examples ./examples
 
-RUN cargo build --release --bin fluxgate \
+ARG ENABLE_APM=false
+RUN if [ "$ENABLE_APM" = "true" ]; then \
+      cargo build --release --bin fluxgate --features apm; \
+    else \
+      cargo build --release --bin fluxgate; \
+    fi \
     && strip target/release/fluxgate
 
 FROM debian:bookworm-slim AS runtime

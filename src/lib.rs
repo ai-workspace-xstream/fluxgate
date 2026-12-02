@@ -5,5 +5,6 @@ pub mod error;
 pub mod hybrid;
 pub mod metrics;
 pub mod proxy;
+pub mod telemetry;
 pub mod tls;
 pub mod vault;

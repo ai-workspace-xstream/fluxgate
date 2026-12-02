@@ -6,6 +6,14 @@ authors = ["Fluxgate Team"]
 description = "Lightweight HTTP/HTTPS Reverse Proxy based on Pingora"
 license = "Apache-2.0"
 
+[features]
+default = []
+apm = [
+  "dep:opentelemetry",
+  "dep:opentelemetry_sdk",
+  "dep:opentelemetry-otlp",
+]
+
 [dependencies]
 pingora = { version = "0.9.1", default-features = false, features = ["proxy", "openssl"] }
 tokio = { version = "1.38", features = ["full"] }
@@ -35,6 +43,9 @@ hex = "0.4"
 url = "2.5"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 libc = "0.2"
+opentelemetry = { version = "0.27", optional = true }
+opentelemetry_sdk = { version = "0.27", features = ["rt-tokio", "trace"], optional = true }
+opentelemetry-otlp = { version = "0.27", default-features = false, features = ["trace", "http-proto", "reqwest-client"], optional = true }
 
 [dev-dependencies]
 tempfile = "3.10"

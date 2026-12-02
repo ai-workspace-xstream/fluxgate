@@ -5,6 +5,7 @@ use crate::config::{
 use crate::hybrid::CompiledHybridUpstream;
 use crate::metrics::MetricsRegistry;
 use crate::proxy::route::{uds_path_string, CompiledRouter, RouteResolution};
+use crate::telemetry;
 use crate::vault::SecretStore;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -93,6 +94,7 @@ pub struct FluxgateCtx {
     pub fallback_candidate: Option<FallbackCandidate>,
     pub start_time: Instant,
     pub active_counted: bool,
+    pub trace_span: telemetry::RequestSpan,
 }
 
 impl Default for FluxgateCtx {
@@ -112,6 +114,7 @@ impl Default for FluxgateCtx {
             fallback_candidate: None,
             start_time: Instant::now(),
             active_counted: false,
+            trace_span: telemetry::RequestSpan::noop(),
         }
     }
 }
@@ -193,6 +196,7 @@ impl ProxyHttp for FluxgateProxy {
         ctx: &mut Self::CTX,
     ) -> pingora::Result<bool> {
         ctx.start_time = Instant::now();
+        ctx.trace_span = telemetry::start_request_span(session);
         if let Some(m) = &self.metrics {
             m.inc_active();
             ctx.active_counted = true;
@@ -407,6 +411,7 @@ impl ProxyHttp for FluxgateProxy {
             "http"
         };
         upstream_request.insert_header("X-Forwarded-Proto", proto)?;
+        telemetry::inject_upstream_headers(&ctx.trace_span, upstream_request);
         Ok(())
     }
 
@@ -489,26 +494,36 @@ impl ProxyHttp for FluxgateProxy {
     }
 
     async fn logging(&self, session: &mut Session, e: Option<&Error>, ctx: &mut Self::CTX) {
+        let is_downstream_cancel = e.is_some_and(|err| {
+            err.esource() == &ErrorSource::Downstream
+                || err.to_string().contains("stream no longer needed")
+                || err.to_string().contains("Client closed H2")
+        });
+        let status = session
+            .response_written()
+            .map(|resp| resp.status.as_u16())
+            .unwrap_or(if is_downstream_cancel {
+                499
+            } else if e.is_some() {
+                502
+            } else {
+                0
+            });
+        let err_msg = e
+            .filter(|_| !is_downstream_cancel)
+            .map(|err| err.to_string());
+        telemetry::finish_request_span(
+            std::mem::take(&mut ctx.trace_span),
+            status,
+            ctx.route_label,
+            err_msg.as_deref(),
+        );
+
         if let Some(m) = &self.metrics {
             if ctx.active_counted {
                 m.dec_active();
                 ctx.active_counted = false;
             }
-            let is_downstream_cancel = e.is_some_and(|err| {
-                err.esource() == &ErrorSource::Downstream
-                    || err.to_string().contains("stream no longer needed")
-                    || err.to_string().contains("Client closed H2")
-            });
-            let status = session
-                .response_written()
-                .map(|resp| resp.status.as_u16())
-                .unwrap_or(if is_downstream_cancel {
-                    499
-                } else if e.is_some() {
-                    502
-                } else {
-                    0
-                });
             let elapsed = ctx.start_time.elapsed().as_secs_f64();
             m.record_request(&ctx.host, ctx.route_label, status, elapsed);
             if let Some(err) = e {
