@@ -8,6 +8,7 @@ pub fn is_enabled() -> bool {
     TRACING_ENABLED.load(Ordering::Relaxed)
 }
 
+#[cfg(any(feature = "apm", test))]
 fn env_truthy(key: &str) -> Option<bool> {
     std::env::var(key)
         .ok()
@@ -18,6 +19,7 @@ fn env_truthy(key: &str) -> Option<bool> {
         })
 }
 
+#[cfg(any(feature = "apm", test))]
 fn first_non_empty(keys: &[&str]) -> Option<String> {
     for k in keys {
         if let Ok(v) = std::env::var(k) {
@@ -30,6 +32,7 @@ fn first_non_empty(keys: &[&str]) -> Option<String> {
     None
 }
 
+#[cfg(any(feature = "apm", test))]
 fn resolve_runtime_enabled() -> bool {
     if env_truthy("OTEL_SDK_DISABLED") == Some(true) {
         return false;
@@ -71,7 +74,8 @@ mod imp {
     use opentelemetry::{Context, KeyValue};
     use opentelemetry_otlp::{SpanExporter, WithExportConfig};
     use opentelemetry_sdk::propagation::TraceContextPropagator;
-    use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
+    use opentelemetry_sdk::runtime::Tokio;
+    use opentelemetry_sdk::trace::{Sampler, TracerProvider};
     use opentelemetry_sdk::Resource;
     use std::sync::OnceLock;
 
@@ -102,7 +106,7 @@ mod imp {
     }
 
     pub struct TelemetryGuard {
-        provider: Option<SdkTracerProvider>,
+        provider: Option<TracerProvider>,
     }
 
     impl Drop for TelemetryGuard {
@@ -116,6 +120,12 @@ mod imp {
     #[derive(Default)]
     pub struct RequestSpan {
         cx: Option<Context>,
+    }
+
+    impl RequestSpan {
+        pub fn noop() -> Self {
+            Self::default()
+        }
     }
 
     pub fn init_from_env() -> TelemetryGuard {
@@ -157,12 +167,12 @@ mod imp {
             attrs.push(KeyValue::new("deployment.environment", env_val));
         }
 
-        let provider = SdkTracerProvider::builder()
-            .with_batch_exporter(exporter)
+        let provider = TracerProvider::builder()
+            .with_batch_exporter(exporter, Tokio)
             .with_sampler(Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(
                 sample_rate,
             ))))
-            .with_resource(Resource::builder_empty().with_attributes(attrs).build())
+            .with_resource(Resource::new(attrs))
             .build();
 
         global::set_tracer_provider(provider.clone());
@@ -182,7 +192,7 @@ mod imp {
 
     pub fn start_request_span(session: &Session) -> RequestSpan {
         if !is_enabled() {
-            return RequestSpan::default();
+            return RequestSpan::noop();
         }
         let req = session.req_header();
         let parent_cx = propagator().extract(&HeaderExtractor(&req.headers));
@@ -199,7 +209,7 @@ mod imp {
         let tracer = global::tracer("fluxgate");
         let mut builder = tracer.span_builder(span_name);
         builder.span_kind = Some(SpanKind::Server);
-        let span = tracer.build_with_context(builder, &parent_cx);
+        let mut span = tracer.build_with_context(builder, &parent_cx);
         span.set_attribute(KeyValue::new("http.request.method", method));
         span.set_attribute(KeyValue::new("url.path", path));
         if !host.is_empty() {
@@ -246,6 +256,12 @@ mod imp {
 
     #[derive(Default)]
     pub struct RequestSpan;
+
+    impl RequestSpan {
+        pub fn noop() -> Self {
+            Self
+        }
+    }
 
     pub fn init_from_env() -> TelemetryGuard {
         TRACING_ENABLED.store(false, Ordering::Relaxed);

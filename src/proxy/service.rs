@@ -114,7 +114,7 @@ impl Default for FluxgateCtx {
             fallback_candidate: None,
             start_time: Instant::now(),
             active_counted: false,
-            trace_span: telemetry::RequestSpan::default(),
+            trace_span: telemetry::RequestSpan::noop(),
         }
     }
 }
