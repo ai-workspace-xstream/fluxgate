@@ -91,7 +91,11 @@ pub struct FluxgateCtx {
     pub route_label: &'static str,
     pub hybrid_upstream_name: Option<String>,
     pub hybrid_used_fallback: bool,
+    pub hybrid_fallback_reason: Option<&'static str>,
     pub fallback_candidate: Option<FallbackCandidate>,
+    pub fallback_on_status: Vec<u16>,
+    pub fallback_on_headers: Vec<(String, String)>,
+    pub pending_fallback_reason: Option<&'static str>,
     pub start_time: Instant,
     pub active_counted: bool,
     pub trace_span: telemetry::RequestSpan,
@@ -111,7 +115,11 @@ impl Default for FluxgateCtx {
             route_label: "unknown",
             hybrid_upstream_name: None,
             hybrid_used_fallback: false,
+            hybrid_fallback_reason: None,
             fallback_candidate: None,
+            fallback_on_status: Vec::new(),
+            fallback_on_headers: Vec::new(),
+            pending_fallback_reason: None,
             start_time: Instant::now(),
             active_counted: false,
             trace_span: telemetry::RequestSpan::noop(),
@@ -180,6 +188,70 @@ impl FluxgateProxy {
         session.write_response_body(Some(bytes), true).await?;
         Ok(true)
     }
+}
+
+fn response_header_matches_any(headers: &http::HeaderMap, configured: &[(String, String)]) -> bool {
+    configured.iter().any(|(name, expected)| {
+        headers
+            .get(name.as_str())
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|actual| actual == expected)
+    })
+}
+
+fn fallback_response_reason(
+    status: u16,
+    headers: &http::HeaderMap,
+    statuses: &[u16],
+    configured_headers: &[(String, String)],
+) -> Option<&'static str> {
+    if statuses.contains(&status) {
+        Some("status")
+    } else if response_header_matches_any(headers, configured_headers) {
+        Some("header")
+    } else {
+        None
+    }
+}
+
+fn request_can_be_replayed(method: &str, retry_buffer_truncated: bool) -> bool {
+    http::Method::from_bytes(method.as_bytes()).is_ok_and(|method| method.is_idempotent())
+        && !retry_buffer_truncated
+}
+
+fn fallback_retry_allowed(
+    method: &str,
+    retry_buffer_truncated: bool,
+    response_started: bool,
+) -> bool {
+    !response_started && request_can_be_replayed(method, retry_buffer_truncated)
+}
+
+fn activate_hybrid_fallback(
+    session: &mut Session,
+    ctx: &mut FluxgateCtx,
+    reason: &'static str,
+) -> bool {
+    let Some(fallback) = ctx.fallback_candidate.take() else {
+        return false;
+    };
+    ctx.upstream = Some(fallback.upstream);
+    ctx.transport = fallback.transport;
+    ctx.rewrite_host = fallback.rewrite_host;
+    ctx.headers_up = fallback.headers_up;
+    ctx.connect_timeout = fallback.connect_timeout;
+    ctx.read_timeout = fallback.read_timeout;
+    ctx.flush_immediately = fallback.flush_immediately;
+    ctx.hybrid_upstream_name = Some(fallback.name);
+    ctx.hybrid_used_fallback = true;
+    ctx.hybrid_fallback_reason = Some(reason);
+    session.set_read_timeout(Some(ctx.read_timeout));
+    session.set_write_timeout(Some(ctx.read_timeout));
+    session.set_keepalive(Some(ctx.transport.idle_timeout_secs));
+    if ctx.flush_immediately {
+        session.upstream_compression.adjust_level(0);
+    }
+    true
 }
 
 #[async_trait]
@@ -302,6 +374,8 @@ impl ProxyHttp for FluxgateProxy {
                 ctx.read_timeout = rw_timeout;
                 ctx.flush_immediately = chosen.flush_immediately;
                 ctx.hybrid_upstream_name = Some(chosen.name.clone());
+                ctx.fallback_on_status = chosen.fallback_on_status.clone();
+                ctx.fallback_on_headers = chosen.fallback_on_headers.clone();
                 Ok(false)
             }
         }
@@ -417,14 +491,36 @@ impl ProxyHttp for FluxgateProxy {
 
     async fn response_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         upstream_response: &mut ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> pingora::Result<()> {
         if let Some(up_name) = &ctx.hybrid_upstream_name {
             upstream_response.insert_header("X-Fluxgate-Upstream", up_name)?;
             if ctx.hybrid_used_fallback {
-                upstream_response.insert_header("X-Fluxgate-Fallback", "connect_error")?;
+                upstream_response.insert_header(
+                    "X-Fluxgate-Fallback",
+                    ctx.hybrid_fallback_reason.unwrap_or("upstream_error"),
+                )?;
+            } else if ctx.fallback_candidate.is_some()
+                && fallback_retry_allowed(
+                    session.req_header().method.as_str(),
+                    session.as_ref().retry_buffer_truncated(),
+                    session.response_written().is_some(),
+                )
+            {
+                if let Some(reason) = fallback_response_reason(
+                    upstream_response.status.as_u16(),
+                    &upstream_response.headers,
+                    &ctx.fallback_on_status,
+                    &ctx.fallback_on_headers,
+                ) {
+                    ctx.pending_fallback_reason = Some(reason);
+                    return Err(Error::explain(
+                        ErrorType::HTTPStatus(upstream_response.status.as_u16()),
+                        "Configured hybrid response fallback matched",
+                    ));
+                }
             }
         }
         Ok(())
@@ -437,25 +533,16 @@ impl ProxyHttp for FluxgateProxy {
         ctx: &mut Self::CTX,
         mut e: Box<Error>,
     ) -> Box<Error> {
-        if session.response_written().is_none() {
-            if let Some(fb) = ctx.fallback_candidate.take() {
-                tracing::warn!(
-                    "Primary hybrid upstream failed to connect ({}), failing over to '{}'",
-                    e,
-                    fb.name
-                );
-                ctx.upstream = Some(fb.upstream);
-                ctx.transport = fb.transport;
-                ctx.rewrite_host = fb.rewrite_host;
-                ctx.headers_up = fb.headers_up;
-                ctx.connect_timeout = fb.connect_timeout;
-                ctx.read_timeout = fb.read_timeout;
-                ctx.flush_immediately = fb.flush_immediately;
-                ctx.hybrid_upstream_name = Some(fb.name);
-                ctx.hybrid_used_fallback = true;
-                e.set_retry(true);
-                return e;
-            }
+        if session.response_written().is_none()
+            && activate_hybrid_fallback(session, ctx, "connect_error")
+        {
+            tracing::warn!(
+                "Primary hybrid upstream failed to connect ({}), failing over to '{}'",
+                e,
+                ctx.hybrid_upstream_name.as_deref().unwrap_or("unknown")
+            );
+            e.set_retry(true);
+            return e;
         }
         e.set_retry(false);
         e
@@ -473,10 +560,42 @@ impl ProxyHttp for FluxgateProxy {
             "Peer: {} (h2c={}, reused={})",
             peer, ctx.transport.h2c, client_reused
         ));
-        if session.req_header().method.is_idempotent()
-            && !session.as_ref().retry_buffer_truncated()
-            && session.response_written().is_none()
+        let response_not_started = session.response_written().is_none();
+        let request_replayable = fallback_retry_allowed(
+            session.req_header().method.as_str(),
+            session.as_ref().retry_buffer_truncated(),
+            session.response_written().is_some(),
+        );
+
+        if let Some(reason) = ctx.pending_fallback_reason.take() {
+            if response_not_started
+                && request_replayable
+                && activate_hybrid_fallback(session, ctx, reason)
+            {
+                tracing::warn!(
+                    "Configured hybrid {} fallback selected after upstream response/error: '{}'",
+                    reason,
+                    ctx.hybrid_upstream_name.as_deref().unwrap_or("unknown")
+                );
+                e.set_retry(true);
+                return e;
+            }
+            e.set_retry(false);
+            return e;
+        }
+
+        if response_not_started
+            && request_replayable
+            && ctx.fallback_candidate.is_some()
+            && e.esource() == &ErrorSource::Upstream
+            && activate_hybrid_fallback(session, ctx, "upstream_error")
         {
+            tracing::warn!(
+                "Hybrid primary upstream error before downstream response; failing over to '{}'",
+                ctx.hybrid_upstream_name.as_deref().unwrap_or("unknown")
+            );
+            e.set_retry(true);
+        } else if response_not_started && request_replayable {
             e.retry.decide_reuse(client_reused);
         } else {
             e.set_retry(false);
@@ -576,5 +695,39 @@ mod tests {
         assert_eq!(transport.max_h2_streams, DEFAULT_MAX_H2_STREAMS);
         assert_eq!(transport.read_timeout_secs, DEFAULT_READ_TIMEOUT_SECS);
         assert_eq!(transport.idle_timeout_secs, DEFAULT_IDLE_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn test_hybrid_response_fallback_matching() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-xconnect-fallback", "origin-go".parse().unwrap());
+        let configured_headers = vec![("X-XConnect-Fallback".to_string(), "origin-go".to_string())];
+
+        assert_eq!(
+            fallback_response_reason(503, &headers, &[429, 503], &[]),
+            Some("status")
+        );
+        assert_eq!(
+            fallback_response_reason(200, &headers, &[503], &configured_headers),
+            Some("header")
+        );
+        assert_eq!(
+            fallback_response_reason(
+                200,
+                &headers,
+                &[503],
+                &[("x-xconnect-fallback".into(), "other".into())]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn test_hybrid_fallback_replay_safety() {
+        assert!(fallback_retry_allowed("GET", false, false));
+        assert!(fallback_retry_allowed("HEAD", false, false));
+        assert!(!fallback_retry_allowed("POST", false, false));
+        assert!(!fallback_retry_allowed("GET", true, false));
+        assert!(!fallback_retry_allowed("GET", false, true));
     }
 }

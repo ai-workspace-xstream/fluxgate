@@ -291,9 +291,13 @@ pub use imp::{
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn runtime_disabled_when_endpoint_missing() {
+        let _guard = ENV_LOCK.lock().unwrap();
         std::env::remove_var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT");
         std::env::remove_var("OTEL_EXPORTER_OTLP_ENDPOINT");
         std::env::remove_var("OTEL_SDK_DISABLED");
@@ -302,6 +306,7 @@ mod tests {
 
     #[test]
     fn runtime_respects_otel_sdk_disabled() {
+        let _guard = ENV_LOCK.lock().unwrap();
         std::env::set_var(
             "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
             "http://127.0.0.1:9529/otel/v1/traces",
