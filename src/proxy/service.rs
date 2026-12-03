@@ -190,10 +190,7 @@ impl FluxgateProxy {
     }
 }
 
-fn response_header_matches_any(
-    headers: &http::HeaderMap,
-    configured: &[(String, String)],
-) -> bool {
+fn response_header_matches_any(headers: &http::HeaderMap, configured: &[(String, String)]) -> bool {
     configured.iter().any(|(name, expected)| {
         headers
             .get(name.as_str())
@@ -218,8 +215,7 @@ fn fallback_response_reason(
 }
 
 fn request_can_be_replayed(method: &str, retry_buffer_truncated: bool) -> bool {
-    http::Method::from_bytes(method.as_bytes())
-        .is_ok_and(|method| method.is_idempotent())
+    http::Method::from_bytes(method.as_bytes()).is_ok_and(|method| method.is_idempotent())
         && !retry_buffer_truncated
 }
 
@@ -541,7 +537,8 @@ impl ProxyHttp for FluxgateProxy {
             if activate_hybrid_fallback(session, ctx, "connect_error") {
                 tracing::warn!(
                     "Primary hybrid upstream failed to connect ({}), failing over to '{}'",
-                    e, ctx.hybrid_upstream_name.as_deref().unwrap_or("unknown")
+                    e,
+                    ctx.hybrid_upstream_name.as_deref().unwrap_or("unknown")
                 );
                 e.set_retry(true);
                 return e;
@@ -571,7 +568,8 @@ impl ProxyHttp for FluxgateProxy {
         );
 
         if let Some(reason) = ctx.pending_fallback_reason.take() {
-            if response_not_started && request_replayable
+            if response_not_started
+                && request_replayable
                 && activate_hybrid_fallback(session, ctx, reason)
             {
                 tracing::warn!(
@@ -586,7 +584,9 @@ impl ProxyHttp for FluxgateProxy {
             return e;
         }
 
-        if response_not_started && request_replayable && ctx.fallback_candidate.is_some()
+        if response_not_started
+            && request_replayable
+            && ctx.fallback_candidate.is_some()
             && e.esource() == &ErrorSource::Upstream
             && activate_hybrid_fallback(session, ctx, "upstream_error")
         {
