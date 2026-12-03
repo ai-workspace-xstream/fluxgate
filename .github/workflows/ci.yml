@@ -57,7 +57,7 @@ jobs:
 
       - name: Build release binary
         run: |
-          cargo build --release
+          cargo build --release --features apm
           strip target/release/fluxgate
           ls -lh target/release/fluxgate
 
