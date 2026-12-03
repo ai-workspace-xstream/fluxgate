@@ -169,3 +169,5 @@ networkPolicy:
     app.kubernetes.io/name: traefik
   goFallbackNamespace: web-saas-prod
   vaultNamespace: vault-prod
+
+extraEnv: []

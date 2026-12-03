@@ -53,16 +53,21 @@ spec:
               containerPort: {{ .Values.metrics.port }}
               protocol: TCP
             {{- end }}
-          {{- if or .Values.vault.enabled .Values.externalSecret.enabled .Values.vault.envSecretName }}
+          {{- if or .Values.vault.enabled .Values.externalSecret.enabled .Values.vault.envSecretName .Values.extraEnv }}
           env:
             {{- if .Values.vault.addr }}
             - name: VAULT_ADDR
               value: {{ .Values.vault.addr | quote }}
             {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- if or .Values.vault.enabled .Values.externalSecret.enabled .Values.vault.envSecretName }}
           envFrom:
             - secretRef:
                 name: {{ include "fluxgate.secretName" . }}
                 optional: true
+          {{- end }}
           {{- end }}
           livenessProbe:
             {{- toYaml .Values.livenessProbe | nindent 12 }}
