@@ -533,16 +533,16 @@ impl ProxyHttp for FluxgateProxy {
         ctx: &mut Self::CTX,
         mut e: Box<Error>,
     ) -> Box<Error> {
-        if session.response_written().is_none() {
-            if activate_hybrid_fallback(session, ctx, "connect_error") {
-                tracing::warn!(
-                    "Primary hybrid upstream failed to connect ({}), failing over to '{}'",
-                    e,
-                    ctx.hybrid_upstream_name.as_deref().unwrap_or("unknown")
-                );
-                e.set_retry(true);
-                return e;
-            }
+        if session.response_written().is_none()
+            && activate_hybrid_fallback(session, ctx, "connect_error")
+        {
+            tracing::warn!(
+                "Primary hybrid upstream failed to connect ({}), failing over to '{}'",
+                e,
+                ctx.hybrid_upstream_name.as_deref().unwrap_or("unknown")
+            );
+            e.set_retry(true);
+            return e;
         }
         e.set_retry(false);
         e
@@ -552,7 +552,7 @@ impl ProxyHttp for FluxgateProxy {
         &self,
         peer: &HttpPeer,
         session: &mut Session,
-        mut e: Box<Error>,
+        e: Box<Error>,
         ctx: &mut Self::CTX,
         client_reused: bool,
     ) -> Box<Error> {
