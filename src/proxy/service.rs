@@ -223,6 +223,14 @@ fn request_can_be_replayed(method: &str, retry_buffer_truncated: bool) -> bool {
         && !retry_buffer_truncated
 }
 
+fn fallback_retry_allowed(
+    method: &str,
+    retry_buffer_truncated: bool,
+    response_started: bool,
+) -> bool {
+    !response_started && request_can_be_replayed(method, retry_buffer_truncated)
+}
+
 fn activate_hybrid_fallback(
     session: &mut Session,
     ctx: &mut FluxgateCtx,
@@ -499,9 +507,10 @@ impl ProxyHttp for FluxgateProxy {
                     ctx.hybrid_fallback_reason.unwrap_or("upstream_error"),
                 )?;
             } else if ctx.fallback_candidate.is_some()
-                && request_can_be_replayed(
+                && fallback_retry_allowed(
                     session.req_header().method.as_str(),
                     session.as_ref().retry_buffer_truncated(),
+                    session.response_written().is_some(),
                 )
             {
                 if let Some(reason) = fallback_response_reason(
@@ -555,9 +564,10 @@ impl ProxyHttp for FluxgateProxy {
             peer, ctx.transport.h2c, client_reused
         ));
         let response_not_started = session.response_written().is_none();
-        let request_replayable = request_can_be_replayed(
+        let request_replayable = fallback_retry_allowed(
             session.req_header().method.as_str(),
             session.as_ref().retry_buffer_truncated(),
+            session.response_written().is_some(),
         );
 
         if let Some(reason) = ctx.pending_fallback_reason.take() {
@@ -714,9 +724,10 @@ mod tests {
 
     #[test]
     fn test_hybrid_fallback_replay_safety() {
-        assert!(request_can_be_replayed("GET", false));
-        assert!(request_can_be_replayed("HEAD", false));
-        assert!(!request_can_be_replayed("POST", false));
-        assert!(!request_can_be_replayed("GET", true));
+        assert!(fallback_retry_allowed("GET", false, false));
+        assert!(fallback_retry_allowed("HEAD", false, false));
+        assert!(!fallback_retry_allowed("POST", false, false));
+        assert!(!fallback_retry_allowed("GET", true, false));
+        assert!(!fallback_retry_allowed("GET", false, true));
     }
 }
