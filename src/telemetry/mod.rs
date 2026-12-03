@@ -128,6 +128,22 @@ mod imp {
         }
     }
 
+    static TELEMETRY_RUNTIME: std::sync::OnceLock<Option<tokio::runtime::Runtime>> =
+        std::sync::OnceLock::new();
+
+    fn telemetry_runtime() -> Option<&'static tokio::runtime::Runtime> {
+        TELEMETRY_RUNTIME
+            .get_or_init(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .thread_name("fluxgate-otel")
+                    .enable_all()
+                    .build()
+                    .ok()
+            })
+            .as_ref()
+    }
+
     pub fn init_from_env() -> TelemetryGuard {
         global::set_text_map_propagator(TraceContextPropagator::new());
         let endpoint = match first_non_empty(&[
@@ -148,6 +164,12 @@ mod imp {
             .and_then(|s| s.parse::<f64>().ok())
             .unwrap_or(1.0)
             .clamp(0.0, 1.0);
+
+        let _rt_guard = if tokio::runtime::Handle::try_current().is_ok() {
+            None
+        } else {
+            telemetry_runtime().map(|rt| rt.enter())
+        };
 
         let exporter = match SpanExporter::builder()
             .with_http()
@@ -294,6 +316,24 @@ mod tests {
     use std::sync::Mutex;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(feature = "apm")]
+    #[test]
+    fn init_on_sync_thread_with_endpoint_does_not_panic() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        std::env::set_var(
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+            "http://127.0.0.1:4318/v1/traces",
+        );
+        std::env::set_var("OTEL_SDK_DISABLED", "false");
+        std::env::set_var("FLUXGATE_APM_ENABLED", "true");
+        let guard = init_from_env();
+        assert!(is_enabled());
+        drop(guard);
+        std::env::remove_var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT");
+        std::env::remove_var("OTEL_SDK_DISABLED");
+        std::env::remove_var("FLUXGATE_APM_ENABLED");
+    }
 
     #[test]
     fn runtime_disabled_when_endpoint_missing() {
