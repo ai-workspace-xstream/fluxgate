@@ -437,7 +437,7 @@ impl MetricsRegistry {
                 for b in &hd.daily_buckets {
                     let _ = writeln!(
                         out,
-                        "cloudflare_hyperdrive_daily_queries{{config_id="{}",cache_status="{}",event_status="{}"}} {}",
+                        r#"cloudflare_hyperdrive_daily_queries{{config_id="{}",cache_status="{}",event_status="{}"}} {}"#,
                         escape_label(&b.config_id),
                         escape_label(&b.cache_status),
                         escape_label(&b.event_status),
@@ -469,12 +469,12 @@ impl MetricsRegistry {
                     let cid = escape_label(cfg_id);
                     let _ = writeln!(
                         out,
-                        "cloudflare_hyperdrive_daily_total_queries{{config_id="{}"}} {}",
+                        r#"cloudflare_hyperdrive_daily_total_queries{{config_id="{}"}} {}"#,
                         cid, total
                     );
                     let _ = writeln!(
                         out,
-                        "cloudflare_hyperdrive_daily_quota_ratio{{config_id="{}"}} {:.6}",
+                        r#"cloudflare_hyperdrive_daily_quota_ratio{{config_id="{}"}} {:.6}"#,
                         cid,
                         *total as f64 / 100_000.0
                     );
@@ -485,7 +485,7 @@ impl MetricsRegistry {
                     };
                     let _ = writeln!(
                         out,
-                        "cloudflare_hyperdrive_daily_cache_hit_ratio{{config_id="{}"}} {:.6}",
+                        r#"cloudflare_hyperdrive_daily_cache_hit_ratio{{config_id="{}"}} {:.6}"#,
                         cid, hit_ratio
                     );
                 }
@@ -498,7 +498,7 @@ impl MetricsRegistry {
                 for b in &hd.recent_5m_buckets {
                     let _ = writeln!(
                         out,
-                        "cloudflare_hyperdrive_queries_5m{{config_id="{}",cache_status="{}",event_status="{}"}} {}",
+                        r#"cloudflare_hyperdrive_queries_5m{{config_id="{}",cache_status="{}",event_status="{}"}} {}"#,
                         escape_label(&b.config_id),
                         escape_label(&b.cache_status),
                         escape_label(&b.event_status),
@@ -886,7 +886,7 @@ impl BackgroundService for CloudflareHyperdrivePoller {
 }
 
 #[cfg(test)]
-mod tests {
+mod hyperdrive_tests {
     use super::*;
 
     #[test]
@@ -924,7 +924,6 @@ mod tests {
         assert!(prom.contains(r#"cloudflare_hyperdrive_daily_quota_ratio{config_id="cfg1"} 0.020000"#));
         assert!(prom.contains(r#"cloudflare_hyperdrive_daily_cache_hit_ratio{config_id="cfg1"} 0.750000"#));
         assert!(prom.contains(r#"cloudflare_hyperdrive_queries_5m{config_id="cfg1",cache_status="hit",event_status="complete"} 40"#));
-        assert!(!prom.contains(" 99
-"));
+        assert!(!prom.contains(" 99\n"));
     }
 }
