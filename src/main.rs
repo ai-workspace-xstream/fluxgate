@@ -9,7 +9,7 @@ use fluxgate::config::{
     TlsConfig, ValidateOptions, DEFAULT_H2_CONNECTION_WINDOW_SIZE, DEFAULT_H2_STREAM_WINDOW_SIZE,
     DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_MAX_H2_STREAMS,
 };
-use fluxgate::metrics::{MetricsRegistry, MetricsService};
+use fluxgate::metrics::{CloudflareHyperdrivePoller, MetricsRegistry, MetricsService};
 use fluxgate::proxy::service::default_tcp_keepalive;
 use fluxgate::proxy::{CompiledRouter, FluxgateProxy};
 use fluxgate::tls::{build_dynamic_tls_settings, DynamicCertStore};
@@ -522,6 +522,12 @@ fn main() {
                     },
                 );
                 server.add_service(svc);
+                if let Some(hd_poller) = CloudflareHyperdrivePoller::from_env(reg.clone()) {
+                    server.add_service(background_service(
+                        "Fluxgate Cloudflare Hyperdrive Poller",
+                        hd_poller,
+                    ));
+                }
             }
 
             let vault_client = if let Some(vault_cfg) = &cfg.global.vault {
