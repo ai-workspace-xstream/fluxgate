@@ -39,6 +39,23 @@ pub struct MetricsRegistry {
     config_hash: Mutex<String>,
     tls_cert_expiry: Mutex<HashMap<String, i64>>,
     acme_renews: Mutex<HashMap<(String, String, String), u64>>,
+    hyperdrive_snapshot: Mutex<Option<HyperdriveSnapshot>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HyperdriveQueryBucket {
+    pub config_id: String,
+    pub cache_status: String,
+    pub event_status: String,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HyperdriveSnapshot {
+    pub scrape_success: bool,
+    pub last_scrape_unix: i64,
+    pub daily_buckets: Vec<HyperdriveQueryBucket>,
+    pub recent_5m_buckets: Vec<HyperdriveQueryBucket>,
 }
 
 impl Default for MetricsRegistry {
@@ -65,6 +82,7 @@ impl MetricsRegistry {
             config_hash: Mutex::new(String::new()),
             tls_cert_expiry: Mutex::new(HashMap::new()),
             acme_renews: Mutex::new(HashMap::new()),
+            hyperdrive_snapshot: Mutex::new(None),
         }
     }
 
@@ -140,6 +158,12 @@ impl MetricsRegistry {
                 result.to_string(),
             ))
             .or_insert(0) += 1;
+        }
+    }
+
+    pub fn update_hyperdrive_snapshot(&self, snapshot: HyperdriveSnapshot) {
+        if let Ok(mut guard) = self.hyperdrive_snapshot.lock() {
+            *guard = Some(snapshot);
         }
     }
 
@@ -378,6 +402,112 @@ impl MetricsRegistry {
             }
         }
 
+        if let Ok(guard) = self.hyperdrive_snapshot.lock() {
+            if let Some(hd) = guard.as_ref() {
+                let _ = writeln!(
+                    out,
+                    "# HELP cloudflare_hyperdrive_scrape_success Whether the last Cloudflare Hyperdrive GraphQL poll succeeded (1=ok, 0=err)."
+                );
+                let _ = writeln!(out, "# TYPE cloudflare_hyperdrive_scrape_success gauge");
+                let _ = writeln!(
+                    out,
+                    "cloudflare_hyperdrive_scrape_success {}",
+                    if hd.scrape_success { 1 } else { 0 }
+                );
+                let _ = writeln!(
+                    out,
+                    "# HELP cloudflare_hyperdrive_scrape_timestamp_seconds Unix timestamp of last Hyperdrive GraphQL poll."
+                );
+                let _ = writeln!(
+                    out,
+                    "# TYPE cloudflare_hyperdrive_scrape_timestamp_seconds gauge"
+                );
+                let _ = writeln!(
+                    out,
+                    "cloudflare_hyperdrive_scrape_timestamp_seconds {}",
+                    hd.last_scrape_unix
+                );
+
+                let _ = writeln!(
+                    out,
+                    "# HELP cloudflare_hyperdrive_daily_queries UTC day cumulative Cloudflare Hyperdrive queries."
+                );
+                let _ = writeln!(out, "# TYPE cloudflare_hyperdrive_daily_queries gauge");
+                let mut totals_by_cfg: HashMap<String, (u64, u64)> = HashMap::new();
+                for b in &hd.daily_buckets {
+                    let _ = writeln!(
+                        out,
+                        "cloudflare_hyperdrive_daily_queries{{config_id="{}",cache_status="{}",event_status="{}"}} {}",
+                        escape_label(&b.config_id),
+                        escape_label(&b.cache_status),
+                        escape_label(&b.event_status),
+                        b.count
+                    );
+                    let entry = totals_by_cfg.entry(b.config_id.clone()).or_insert((0, 0));
+                    entry.0 += b.count;
+                    if b.cache_status == "hit" || b.cache_status == "clienthit" {
+                        entry.1 += b.count;
+                    }
+                }
+
+                let _ = writeln!(
+                    out,
+                    "# HELP cloudflare_hyperdrive_daily_total_queries Total UTC day queries per Hyperdrive config."
+                );
+                let _ = writeln!(out, "# TYPE cloudflare_hyperdrive_daily_total_queries gauge");
+                let _ = writeln!(
+                    out,
+                    "# HELP cloudflare_hyperdrive_daily_quota_ratio Fraction of the 100k SQL/day Hyperdrive quota consumed today (UTC)."
+                );
+                let _ = writeln!(out, "# TYPE cloudflare_hyperdrive_daily_quota_ratio gauge");
+                let _ = writeln!(
+                    out,
+                    "# HELP cloudflare_hyperdrive_daily_cache_hit_ratio Cache hit ratio (hit + clienthit) / total for UTC day."
+                );
+                let _ = writeln!(out, "# TYPE cloudflare_hyperdrive_daily_cache_hit_ratio gauge");
+                for (cfg_id, (total, hits)) in &totals_by_cfg {
+                    let cid = escape_label(cfg_id);
+                    let _ = writeln!(
+                        out,
+                        "cloudflare_hyperdrive_daily_total_queries{{config_id="{}"}} {}",
+                        cid, total
+                    );
+                    let _ = writeln!(
+                        out,
+                        "cloudflare_hyperdrive_daily_quota_ratio{{config_id="{}"}} {:.6}",
+                        cid,
+                        *total as f64 / 100_000.0
+                    );
+                    let hit_ratio = if *total > 0 {
+                        *hits as f64 / *total as f64
+                    } else {
+                        0.0
+                    };
+                    let _ = writeln!(
+                        out,
+                        "cloudflare_hyperdrive_daily_cache_hit_ratio{{config_id="{}"}} {:.6}",
+                        cid, hit_ratio
+                    );
+                }
+
+                let _ = writeln!(
+                    out,
+                    "# HELP cloudflare_hyperdrive_queries_5m Latest 5-minute bucket Hyperdrive queries."
+                );
+                let _ = writeln!(out, "# TYPE cloudflare_hyperdrive_queries_5m gauge");
+                for b in &hd.recent_5m_buckets {
+                    let _ = writeln!(
+                        out,
+                        "cloudflare_hyperdrive_queries_5m{{config_id="{}",cache_status="{}",event_status="{}"}} {}",
+                        escape_label(&b.config_id),
+                        escape_label(&b.cache_status),
+                        escape_label(&b.event_status),
+                        b.count
+                    );
+                }
+            }
+        }
+
         out
     }
 }
@@ -478,5 +608,323 @@ mod tests {
             "fluxgate_http_requests_total{host=\"jp-xconnect-01.svc.plus\",route=\"xhttp\",status=\"200\"} 1"
         ));
         assert!(text.contains("fluxgate_upstream_errors_total{upstream=\"/dev/shm/xray.sock\"} 1"));
+    }
+}
+
+pub struct CloudflareHyperdrivePoller {
+    pub account_id: String,
+    pub api_token: String,
+    pub interval_secs: u64,
+    pub registry: Arc<MetricsRegistry>,
+}
+
+impl CloudflareHyperdrivePoller {
+    pub fn from_env(registry: Arc<MetricsRegistry>) -> Option<Self> {
+        let enabled = std::env::var("FLUXGATE_CLOUDFLARE_HYPERDRIVE_METRICS_ENABLED")
+            .ok()
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+            .unwrap_or(true);
+        if !enabled {
+            return None;
+        }
+        let account_id = std::env::var("CLOUDFLARE_ACCOUNT_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())?;
+        let api_token = std::env::var("CLOUDFLARE_API_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())?;
+        let interval_secs = std::env::var("FLUXGATE_CLOUDFLARE_METRICS_INTERVAL_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(300)
+            .max(60);
+        Some(Self {
+            account_id,
+            api_token,
+            interval_secs,
+            registry,
+        })
+    }
+}
+
+pub fn parse_hyperdrive_graphql_response(
+    raw: &str,
+    now_unix: i64,
+) -> Result<HyperdriveSnapshot, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid json: {}", e))?;
+    if let Some(errs) = val.get("errors").and_then(|e| e.as_array()) {
+        if !errs.is_empty() {
+            return Err(format!("graphql errors: {}", errs[0]));
+        }
+    }
+    let acct = val
+        .pointer("/data/viewer/accounts/0")
+        .ok_or_else(|| "missing data.viewer.accounts[0]".to_string())?;
+
+    let mut daily_buckets = Vec::new();
+    if let Some(rows) = acct.get("daily").and_then(|v| v.as_array()) {
+        for r in rows {
+            let dims = r.get("dimensions");
+            let config_id = dims
+                .and_then(|d| d.get("configId"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let cache_status = dims
+                .and_then(|d| d.get("cacheStatus"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("none")
+                .to_string();
+            let event_status = dims
+                .and_then(|d| d.get("eventStatus"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown")
+                .to_string();
+            let count = r.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+            daily_buckets.push(HyperdriveQueryBucket {
+                config_id,
+                cache_status,
+                event_status,
+                count,
+            });
+        }
+    }
+
+    let mut recent_5m_buckets = Vec::new();
+    if let Some(rows) = acct.get("recent5m").and_then(|v| v.as_array()) {
+        let latest_ts = rows
+            .iter()
+            .filter_map(|r| {
+                r.pointer("/dimensions/datetimeFiveMinutes")
+                    .and_then(|v| v.as_str())
+            })
+            .max()
+            .map(|s| s.to_string());
+        if let Some(latest) = latest_ts {
+            for r in rows {
+                let ts = r
+                    .pointer("/dimensions/datetimeFiveMinutes")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if ts != latest {
+                    continue;
+                }
+                let dims = r.get("dimensions");
+                let config_id = dims
+                    .and_then(|d| d.get("configId"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let cache_status = dims
+                    .and_then(|d| d.get("cacheStatus"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("none")
+                    .to_string();
+                let event_status = dims
+                    .and_then(|d| d.get("eventStatus"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let count = r.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+                recent_5m_buckets.push(HyperdriveQueryBucket {
+                    config_id,
+                    cache_status,
+                    event_status,
+                    count,
+                });
+            }
+        }
+    }
+
+    Ok(HyperdriveSnapshot {
+        scrape_success: true,
+        last_scrape_unix: now_unix,
+        daily_buckets,
+        recent_5m_buckets,
+    })
+}
+
+async fn poll_hyperdrive_once(
+    client: &reqwest::Client,
+    account_id: &str,
+    api_token: &str,
+) -> Result<HyperdriveSnapshot, String> {
+    let now = chrono::Utc::now();
+    let day_start = now
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .ok_or_else(|| "invalid UTC midnight".to_string())?
+        .and_utc();
+    let recent_start = now - chrono::Duration::minutes(20);
+
+    let query = r#"
+query($acc: String!, $dayStart: Time!, $recentStart: Time!, $now: Time!) {
+  viewer {
+    accounts(filter: {accountTag: $acc}) {
+      daily: hyperdriveQueriesAdaptiveGroups(
+        limit: 200
+        filter: { datetime_geq: $dayStart, datetime_leq: $now }
+      ) {
+        count
+        dimensions { configId cacheStatus eventStatus }
+      }
+      recent5m: hyperdriveQueriesAdaptiveGroups(
+        limit: 200
+        filter: { datetime_geq: $recentStart, datetime_leq: $now }
+        orderBy: [datetimeFiveMinutes_DESC]
+      ) {
+        count
+        dimensions { datetimeFiveMinutes configId cacheStatus eventStatus }
+      }
+    }
+  }
+}
+"#;
+
+    let payload = serde_json::json!({
+        "query": query,
+        "variables": {
+            "acc": account_id,
+            "dayStart": day_start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "recentStart": recent_start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "now": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        }
+    });
+
+    let resp = client
+        .post("https://api.cloudflare.com/client/v4/graphql")
+        .bearer_auth(api_token)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("request error: {}", e))?;
+
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("HTTP {}: {}", code, &body[..body.len().min(200)]));
+    }
+
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("read body error: {}", e))?;
+    parse_hyperdrive_graphql_response(&body, now.timestamp())
+}
+
+#[async_trait]
+impl BackgroundService for CloudflareHyperdrivePoller {
+    async fn start(&self, mut shutdown: ShutdownWatch) {
+        let client = match reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "Failed to build reqwest client for Hyperdrive poller");
+                return;
+            }
+        };
+
+        tracing::info!(
+            interval_secs = self.interval_secs,
+            "Cloudflare Hyperdrive GraphQL poller started"
+        );
+
+        let mut first = true;
+        loop {
+            if first {
+                first = false;
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                    _ = shutdown.changed() => { return; }
+                }
+            } else {
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(self.interval_secs)) => {}
+                    _ = shutdown.changed() => { return; }
+                }
+            }
+
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+
+            match poll_hyperdrive_once(&client, &self.account_id, &self.api_token).await {
+                Ok(snap) => {
+                    self.registry.update_hyperdrive_snapshot(snap);
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Cloudflare Hyperdrive GraphQL poll failed");
+                    if let Ok(mut guard) = self.registry.hyperdrive_snapshot.lock() {
+                        match guard.as_mut() {
+                            Some(prev) => {
+                                prev.scrape_success = false;
+                                prev.last_scrape_unix = now_unix;
+                            }
+                            None => {
+                                *guard = Some(HyperdriveSnapshot {
+                                    scrape_success: false,
+                                    last_scrape_unix: now_unix,
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hyperdrive_graphql_and_renders_prometheus() {
+        let sample = r#"{
+          "data": {
+            "viewer": {
+              "accounts": [{
+                "daily": [
+                  {"count": 1000, "dimensions": {"configId": "cfg1", "cacheStatus": "hit", "eventStatus": "complete"}},
+                  {"count": 500, "dimensions": {"configId": "cfg1", "cacheStatus": "clienthit", "eventStatus": "complete"}},
+                  {"count": 500, "dimensions": {"configId": "cfg1", "cacheStatus": "miss", "eventStatus": "complete"}}
+                ],
+                "recent5m": [
+                  {"count": 40, "dimensions": {"datetimeFiveMinutes": "2026-12-06T14:00:00Z", "configId": "cfg1", "cacheStatus": "hit", "eventStatus": "complete"}},
+                  {"count": 10, "dimensions": {"datetimeFiveMinutes": "2026-12-06T14:00:00Z", "configId": "cfg1", "cacheStatus": "miss", "eventStatus": "complete"}},
+                  {"count": 99, "dimensions": {"datetimeFiveMinutes": "2026-12-06T13:55:00Z", "configId": "cfg1", "cacheStatus": "miss", "eventStatus": "complete"}}
+                ]
+              }]
+            }
+          },
+          "errors": null
+        }"#;
+
+        let snap = parse_hyperdrive_graphql_response(sample, 1796565600).unwrap();
+        assert!(snap.scrape_success);
+        assert_eq!(snap.daily_buckets.len(), 3);
+        assert_eq!(snap.recent_5m_buckets.len(), 2);
+
+        let reg = MetricsRegistry::new();
+        reg.update_hyperdrive_snapshot(snap);
+        let prom = reg.render_prometheus();
+        assert!(prom.contains("cloudflare_hyperdrive_scrape_success 1"));
+        assert!(prom.contains("cloudflare_hyperdrive_daily_total_queries{config_id="cfg1"} 2000"));
+        assert!(prom.contains("cloudflare_hyperdrive_daily_quota_ratio{config_id="cfg1"} 0.020000"));
+        assert!(prom.contains("cloudflare_hyperdrive_daily_cache_hit_ratio{config_id="cfg1"} 0.750000"));
+        assert!(prom.contains("cloudflare_hyperdrive_queries_5m{config_id="cfg1",cache_status="hit",event_status="complete"} 40"));
+        assert!(!prom.contains(" 99
+"));
     }
 }
