@@ -920,10 +920,10 @@ mod tests {
         reg.update_hyperdrive_snapshot(snap);
         let prom = reg.render_prometheus();
         assert!(prom.contains("cloudflare_hyperdrive_scrape_success 1"));
-        assert!(prom.contains("cloudflare_hyperdrive_daily_total_queries{config_id="cfg1"} 2000"));
-        assert!(prom.contains("cloudflare_hyperdrive_daily_quota_ratio{config_id="cfg1"} 0.020000"));
-        assert!(prom.contains("cloudflare_hyperdrive_daily_cache_hit_ratio{config_id="cfg1"} 0.750000"));
-        assert!(prom.contains("cloudflare_hyperdrive_queries_5m{config_id="cfg1",cache_status="hit",event_status="complete"} 40"));
+        assert!(prom.contains(r#"cloudflare_hyperdrive_daily_total_queries{config_id="cfg1"} 2000"#));
+        assert!(prom.contains(r#"cloudflare_hyperdrive_daily_quota_ratio{config_id="cfg1"} 0.020000"#));
+        assert!(prom.contains(r#"cloudflare_hyperdrive_daily_cache_hit_ratio{config_id="cfg1"} 0.750000"#));
+        assert!(prom.contains(r#"cloudflare_hyperdrive_queries_5m{config_id="cfg1",cache_status="hit",event_status="complete"} 40"#));
         assert!(!prom.contains(" 99
 "));
     }
