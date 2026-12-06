@@ -454,7 +454,10 @@ impl MetricsRegistry {
                     out,
                     "# HELP cloudflare_hyperdrive_daily_total_queries Total UTC day queries per Hyperdrive config."
                 );
-                let _ = writeln!(out, "# TYPE cloudflare_hyperdrive_daily_total_queries gauge");
+                let _ = writeln!(
+                    out,
+                    "# TYPE cloudflare_hyperdrive_daily_total_queries gauge"
+                );
                 let _ = writeln!(
                     out,
                     "# HELP cloudflare_hyperdrive_daily_quota_ratio Fraction of the 100k SQL/day Hyperdrive quota consumed today (UTC)."
@@ -464,7 +467,10 @@ impl MetricsRegistry {
                     out,
                     "# HELP cloudflare_hyperdrive_daily_cache_hit_ratio Cache hit ratio (hit + clienthit) / total for UTC day."
                 );
-                let _ = writeln!(out, "# TYPE cloudflare_hyperdrive_daily_cache_hit_ratio gauge");
+                let _ = writeln!(
+                    out,
+                    "# TYPE cloudflare_hyperdrive_daily_cache_hit_ratio gauge"
+                );
                 for (cfg_id, (total, hits)) in &totals_by_cfg {
                     let cid = escape_label(cfg_id);
                     let _ = writeln!(
@@ -622,7 +628,12 @@ impl CloudflareHyperdrivePoller {
     pub fn from_env(registry: Arc<MetricsRegistry>) -> Option<Self> {
         let enabled = std::env::var("FLUXGATE_CLOUDFLARE_HYPERDRIVE_METRICS_ENABLED")
             .ok()
-            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off"
+                )
+            })
             .unwrap_or(true);
         if !enabled {
             return None;
@@ -920,9 +931,14 @@ mod hyperdrive_tests {
         reg.update_hyperdrive_snapshot(snap);
         let prom = reg.render_prometheus();
         assert!(prom.contains("cloudflare_hyperdrive_scrape_success 1"));
-        assert!(prom.contains(r#"cloudflare_hyperdrive_daily_total_queries{config_id="cfg1"} 2000"#));
-        assert!(prom.contains(r#"cloudflare_hyperdrive_daily_quota_ratio{config_id="cfg1"} 0.020000"#));
-        assert!(prom.contains(r#"cloudflare_hyperdrive_daily_cache_hit_ratio{config_id="cfg1"} 0.750000"#));
+        assert!(
+            prom.contains(r#"cloudflare_hyperdrive_daily_total_queries{config_id="cfg1"} 2000"#)
+        );
+        assert!(
+            prom.contains(r#"cloudflare_hyperdrive_daily_quota_ratio{config_id="cfg1"} 0.020000"#)
+        );
+        assert!(prom
+            .contains(r#"cloudflare_hyperdrive_daily_cache_hit_ratio{config_id="cfg1"} 0.750000"#));
         assert!(prom.contains(r#"cloudflare_hyperdrive_queries_5m{config_id="cfg1",cache_status="hit",event_status="complete"} 40"#));
         assert!(!prom.contains(" 99\n"));
     }
