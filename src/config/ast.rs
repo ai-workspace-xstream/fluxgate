@@ -12,7 +12,7 @@ pub struct FluxgateConfig {
     pub sites: Vec<SiteConfig>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct GlobalConfig {
     pub grace_period_secs: u64,
     pub log_level: String,
@@ -24,6 +24,24 @@ pub struct GlobalConfig {
     /// When set, FluxGate peeks ClientHello SNI and either byte-passthroughs
     /// to a local REALITY inbound or hands the connection to HTTPS termination.
     pub l4: Option<L4Config>,
+}
+
+impl fmt::Debug for GlobalConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut fields = f.debug_struct("GlobalConfig");
+        fields
+            .field("grace_period_secs", &self.grace_period_secs)
+            .field("log_level", &self.log_level)
+            .field("http_port", &self.http_port)
+            .field("https_port", &self.https_port)
+            .field("metrics_addr", &self.metrics_addr)
+            .field("vault", &self.vault);
+        // The config fingerprint hashes this output. Keep legacy configs stable.
+        if self.l4.is_some() {
+            fields.field("l4", &self.l4);
+        }
+        fields.finish()
+    }
 }
 
 impl Default for GlobalConfig {
@@ -361,6 +379,8 @@ pub struct L4Config {
     pub https_handoff: L4HttpsHandoff,
     /// Loopback address where Pingora HTTPS listens when handoff is Loopback.
     pub https_loopback: String,
+    pub https_connect_timeout_secs: u64,
+    pub https_idle_timeout_secs: u64,
     pub default_action: L4DefaultAction,
     pub non_tls: L4NonTlsAction,
     pub max_connections: u32,
@@ -375,6 +395,8 @@ impl Default for L4Config {
             max_client_hello: 16 * 1024,
             https_handoff: L4HttpsHandoff::Loopback,
             https_loopback: "127.0.0.1:8444".to_string(),
+            https_connect_timeout_secs: 2,
+            https_idle_timeout_secs: 3600,
             default_action: L4DefaultAction::Https,
             non_tls: L4NonTlsAction::Close,
             max_connections: 20000,

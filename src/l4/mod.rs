@@ -5,7 +5,7 @@
 //! - byte-passthroughs to a local REALITY inbound, or
 //! - forwards the raw stream to a loopback HTTPS listener (existing Pingora path).
 //!
-//! Swarm spillover / peer ingress / health probes are parsed but not active yet.
+//! Swarm spillover, peer ingress and health probes are reserved for a later release.
 
 pub mod client_hello;
 pub mod https_handoff;

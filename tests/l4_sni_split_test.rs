@@ -4,7 +4,7 @@ use fluxgate::l4::router::{L4Decision, L4Router};
 use std::fs;
 use std::time::Duration;
 use tempfile::tempdir;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 #[test]
@@ -23,6 +23,8 @@ fn parses_l4_split_config() {
         max_client_hello    16KiB
         https_handoff       loopback
         https_loopback      127.0.0.1:8444
+        https_connect_timeout 4s
+        https_idle_timeout  2m
         default             https
         non_tls             close
         max_connections     100
@@ -72,6 +74,8 @@ import conf.d/*.conf
     assert_eq!(l4.max_client_hello, 16 * 1024);
     assert_eq!(l4.https_handoff, L4HttpsHandoff::Loopback);
     assert_eq!(l4.https_loopback, "127.0.0.1:8444");
+    assert_eq!(l4.https_connect_timeout_secs, 4);
+    assert_eq!(l4.https_idle_timeout_secs, 120);
     assert_eq!(l4.default_action, L4DefaultAction::Https);
     assert_eq!(l4.non_tls, L4NonTlsAction::Close);
     assert_eq!(l4.rules.len(), 1);
@@ -160,24 +164,92 @@ download.example.com {
 }
 
 #[tokio::test]
-async fn peek_sni_over_tcp() {
+async fn peek_sni_over_tcp_leaves_all_fragments_available() {
+    let mut hello = build_client_hello_for_test(Some("Peek.Example.com."));
+    let mut handshake = hello.split_off(5);
+    // Append a large padding extension. Its two records exceed the old 16 KiB cap.
+    const PADDING: usize = 17_000;
+    const EXT_LENGTH_OFFSET: usize = 45;
+    let extensions = u16::from_be_bytes([
+        handshake[EXT_LENGTH_OFFSET],
+        handshake[EXT_LENGTH_OFFSET + 1],
+    ]);
+    handshake[EXT_LENGTH_OFFSET..EXT_LENGTH_OFFSET + 2]
+        .copy_from_slice(&(extensions + 4 + PADDING as u16).to_be_bytes());
+    handshake.extend_from_slice(&[0, 21]);
+    handshake.extend_from_slice(&(PADDING as u16).to_be_bytes());
+    handshake.resize(handshake.len() + PADDING, 0);
+    let len = ((handshake.len() - 4) as u32).to_be_bytes();
+    handshake[1..4].copy_from_slice(&len[1..]);
+    hello.clear();
+    for fragment in handshake.chunks(16 * 1024) {
+        hello.extend_from_slice(&[0x16, 0x03, 0x01]);
+        hello.extend_from_slice(&(fragment.len() as u16).to_be_bytes());
+        hello.extend_from_slice(fragment);
+    }
+
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let hello = build_client_hello_for_test(Some("Peek.Example.com."));
+    let payload = hello.clone();
 
     let client = tokio::spawn(async move {
         let mut s = TcpStream::connect(addr).await.unwrap();
-        s.write_all(&hello).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        s.write_all(&payload[..7]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        s.write_all(&payload[7..]).await.unwrap();
     });
 
-    let (stream, _) = listener.accept().await.unwrap();
+    let (mut stream, _) = listener.accept().await.unwrap();
     let peek = peek_client_hello_sni(&stream, Duration::from_secs(2), 16 * 1024).await;
+    assert_eq!(peek, HelloPeek::Incomplete);
+    let peek = peek_client_hello_sni(&stream, Duration::from_secs(2), 32 * 1024).await;
     assert_eq!(peek, HelloPeek::Sni("peek.example.com".into()));
-    // Bytes must still be readable after peek
-    let mut buf = vec![0u8; 8];
-    let n = stream.peek(&mut buf).await.unwrap();
-    assert!(n >= 1);
-    assert_eq!(buf[0], 0x16);
-    let _ = client.await;
+    let mut received = Vec::new();
+    stream.read_to_end(&mut received).await.unwrap();
+    assert_eq!(received, hello);
+    client.await.unwrap();
+}
+
+#[test]
+fn validates_l4_routing_and_bindings() {
+    let dir = tempdir().unwrap();
+    let main_file = dir.path().join("Fluxgatefile");
+    let valid = r#"
+{
+    l4_split {
+        listen :443
+        https_loopback 127.0.0.1:8444
+        sni_passthrough reality_main {
+            server_names front.example.com
+            local 127.0.0.1:8443
+        }
+    }
+}
+
+*.cdn.example.com:443 {
+    tls /tmp/cert.pem /tmp/key.pem
+    respond "ok"
+}
+"#;
+    fs::write(&main_file, valid).unwrap();
+    assert_eq!(
+        L4Router::compile(&load_config(&main_file).unwrap())
+            .unwrap()
+            .decide_sni(Some("edge.cdn.example.com")),
+        L4Decision::Https
+    );
+    for (old, new, expected) in [
+        ("front.example.com", "EDGE.cdn.example.com.", "overlaps HTTPS"),
+        ("front.example.com", "*.example.com", "invalid server_name"),
+        ("front.example.com", "front.example.com FRONT.EXAMPLE.COM.", "Duplicate SNI"),
+        ("127.0.0.1:8444", "0.0.0.0:8444", "numeric loopback"),
+        ("127.0.0.1:8444", "127.0.0.1:443", "distinct ports"),
+        ("127.0.0.1:8443", "127.0.0.1:443", "conflicts with a Fluxgate listener"),
+        ("127.0.0.1:8443", "/tmp/xray.sock", "numeric loopback"),
+        ("local 127.0.0.1:8443", "local 127.0.0.1:8443\n            swarm_spillover {\n                enabled true\n            }", "unsupported in single-node mode"),
+    ] {
+        fs::write(&main_file, valid.replace(old, new)).unwrap();
+        let error = load_config(&main_file).unwrap_err().to_string();
+        assert!(error.contains(expected), "{new}: {error}");
+    }
 }

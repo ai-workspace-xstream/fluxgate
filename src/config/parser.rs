@@ -316,6 +316,14 @@ impl Parser {
                 "https_loopback" => {
                     cfg.https_loopback = cursor.expect_word("https_loopback address")?.kind_word();
                 }
+                "https_connect_timeout" => {
+                    let val_tok = cursor.expect_word("https_connect_timeout duration")?;
+                    cfg.https_connect_timeout_secs = parse_duration_secs(&val_tok)?;
+                }
+                "https_idle_timeout" => {
+                    let val_tok = cursor.expect_word("https_idle_timeout duration")?;
+                    cfg.https_idle_timeout_secs = parse_duration_secs(&val_tok)?;
+                }
                 "default" => {
                     let mode = cursor.expect_word("default action")?.kind_word();
                     cfg.default_action = match mode.as_str() {

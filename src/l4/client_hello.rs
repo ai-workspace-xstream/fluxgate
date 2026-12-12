@@ -1,6 +1,6 @@
 //! Peek TLS ClientHello and extract SNI without consuming socket bytes.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::net::TcpStream;
 
 /// Outcome of a ClientHello peek.
@@ -8,7 +8,7 @@ use tokio::net::TcpStream;
 pub enum HelloPeek {
     /// SNI host_name found (already lowercased, trailing dot stripped).
     Sni(String),
-    /// Valid ClientHello but no server_name extension / empty list.
+    /// Valid ClientHello without a server_name extension.
     NoSni,
     /// First byte is not TLS handshake (0x16), or clearly not a ClientHello.
     NonTls,
@@ -16,6 +16,8 @@ pub enum HelloPeek {
     Incomplete,
     /// Length fields / structure invalid.
     Malformed,
+    /// The peer disconnected before the first bytes, or the socket failed.
+    Closed,
 }
 
 /// Peek the TCP stream until a ClientHello is complete (or limits hit), then
@@ -26,32 +28,38 @@ pub async fn peek_client_hello_sni(
     timeout: Duration,
     max_bytes: usize,
 ) -> HelloPeek {
-    let deadline = Instant::now() + timeout;
-    let mut buf = vec![0u8; max_bytes.clamp(512, 16 * 1024)];
+    tokio::time::timeout(timeout, peek_until_classified(stream, max_bytes))
+        .await
+        .unwrap_or(HelloPeek::Incomplete)
+}
 
+async fn peek_until_classified(stream: &TcpStream, max_bytes: usize) -> HelloPeek {
+    if max_bytes == 0 {
+        return HelloPeek::Incomplete;
+    }
+    // A partial peek leaves the socket readable. Retry quickly when the prefix grows
+    // and back off when it stalls, without consuming the bytes that must be relayed.
+    let mut buf = vec![0u8; max_bytes];
+    let mut last_len = 0;
+    let mut retry = Duration::from_millis(1);
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return HelloPeek::Incomplete;
-        }
-
-        let n = match tokio::time::timeout(remaining, stream.peek(&mut buf)).await {
-            Ok(Ok(0)) => return HelloPeek::Incomplete,
-            Ok(Ok(n)) => n,
-            Ok(Err(_)) => return HelloPeek::Incomplete,
-            Err(_) => return HelloPeek::Incomplete,
+        let n = match stream.peek(&mut buf).await {
+            Ok(0) | Err(_) => return HelloPeek::Closed,
+            Ok(n) => n,
         };
 
-        match try_parse_sni(&buf[..n]) {
-            ParseProgress::NeedMore => {
-                if n >= max_bytes || n >= buf.len() {
-                    return HelloPeek::Incomplete;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                continue;
+        if n != last_len {
+            if let ParseProgress::Done(outcome) = try_parse_sni(&buf[..n]) {
+                return outcome;
             }
-            ParseProgress::Done(peek) => return peek,
+            if n == max_bytes {
+                return HelloPeek::Incomplete;
+            }
+            last_len = n;
+            retry = Duration::from_millis(1);
         }
+        tokio::time::sleep(retry).await;
+        retry = (retry * 2).min(Duration::from_millis(8));
     }
 }
 
@@ -85,6 +93,9 @@ fn try_parse_sni(data: &[u8]) -> ParseProgress {
             return ParseProgress::Done(HelloPeek::Malformed);
         }
         let record_len = u16::from_be_bytes([data[offset + 3], data[offset + 4]]) as usize;
+        if record_len == 0 || record_len > 16 * 1024 {
+            return ParseProgress::Done(HelloPeek::Malformed);
+        }
         let record_end = offset + 5 + record_len;
         if record_end > data.len() {
             return ParseProgress::NeedMore;
@@ -132,7 +143,7 @@ fn parse_client_hello_body(hs: &[u8]) -> HelloPeek {
     }
     let sid_len = body[i] as usize;
     i += 1;
-    if i + sid_len > body.len() {
+    if sid_len > 32 || i + sid_len > body.len() {
         return HelloPeek::Malformed;
     }
     i += sid_len;
@@ -142,7 +153,7 @@ fn parse_client_hello_body(hs: &[u8]) -> HelloPeek {
     }
     let cs_len = u16::from_be_bytes([body[i], body[i + 1]]) as usize;
     i += 2;
-    if i + cs_len > body.len() {
+    if cs_len == 0 || cs_len & 1 != 0 || i + cs_len > body.len() {
         return HelloPeek::Malformed;
     }
     i += cs_len;
@@ -152,7 +163,7 @@ fn parse_client_hello_body(hs: &[u8]) -> HelloPeek {
     }
     let comp_len = body[i] as usize;
     i += 1;
-    if i + comp_len > body.len() {
+    if comp_len == 0 || i + comp_len > body.len() {
         return HelloPeek::Malformed;
     }
     i += comp_len;
@@ -165,7 +176,7 @@ fn parse_client_hello_body(hs: &[u8]) -> HelloPeek {
     }
     let ext_len = u16::from_be_bytes([body[i], body[i + 1]]) as usize;
     i += 2;
-    if i + ext_len > body.len() {
+    if i + ext_len != body.len() {
         return HelloPeek::Malformed;
     }
     let exts = &body[i..i + ext_len];
@@ -174,7 +185,11 @@ fn parse_client_hello_body(hs: &[u8]) -> HelloPeek {
 
 fn extract_sni(exts: &[u8]) -> HelloPeek {
     let mut i = 0usize;
-    while i + 4 <= exts.len() {
+    let mut sni = None;
+    while i < exts.len() {
+        if i + 4 > exts.len() {
+            return HelloPeek::Malformed;
+        }
         let typ = u16::from_be_bytes([exts[i], exts[i + 1]]);
         let len = u16::from_be_bytes([exts[i + 2], exts[i + 3]]) as usize;
         i += 4;
@@ -185,51 +200,48 @@ fn extract_sni(exts: &[u8]) -> HelloPeek {
         i += len;
 
         if typ == 0x0000 {
-            if data.len() < 2 {
+            if sni.is_some() || data.len() < 5 {
                 return HelloPeek::Malformed;
             }
             let list_len = u16::from_be_bytes([data[0], data[1]]) as usize;
-            if 2 + list_len > data.len() {
+            if 2 + list_len != data.len() || data[2] != 0 {
                 return HelloPeek::Malformed;
             }
-            let mut j = 2usize;
-            let end = 2 + list_len;
-            while j + 3 <= end {
-                let name_type = data[j];
-                let name_len = u16::from_be_bytes([data[j + 1], data[j + 2]]) as usize;
-                j += 3;
-                if j + name_len > end {
-                    return HelloPeek::Malformed;
-                }
-                if name_type == 0 {
-                    let raw = match std::str::from_utf8(&data[j..j + name_len]) {
-                        Ok(s) => s,
-                        Err(_) => return HelloPeek::Malformed,
-                    };
-                    let normalized = normalize_sni(raw);
-                    if normalized.is_empty() || !is_plausible_hostname(&normalized) {
-                        return HelloPeek::Malformed;
-                    }
-                    return HelloPeek::Sni(normalized);
-                }
-                j += name_len;
+            let name_len = u16::from_be_bytes([data[3], data[4]]) as usize;
+            if 5 + name_len != data.len() {
+                return HelloPeek::Malformed;
             }
-            return HelloPeek::NoSni;
+            let Ok(raw) = std::str::from_utf8(&data[5..]) else {
+                return HelloPeek::Malformed;
+            };
+            let normalized = normalize_sni(raw);
+            if !is_plausible_hostname(&normalized) {
+                return HelloPeek::Malformed;
+            }
+            sni = Some(normalized);
         }
     }
-    HelloPeek::NoSni
+    sni.map_or(HelloPeek::NoSni, HelloPeek::Sni)
 }
 
-fn normalize_sni(host: &str) -> String {
-    host.trim().trim_end_matches('.').to_ascii_lowercase()
+pub(crate) fn normalize_sni(host: &str) -> String {
+    host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
 }
 
-fn is_plausible_hostname(host: &str) -> bool {
+pub(crate) fn is_plausible_hostname(host: &str) -> bool {
     if host.is_empty() || host.len() > 253 {
         return false;
     }
-    host.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_')
+    host.parse::<std::net::IpAddr>().is_err()
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 /// Build a minimal TLS ClientHello (record + handshake) for tests.
@@ -312,6 +324,29 @@ mod tests {
             ParseProgress::NeedMore => {}
             other => panic!("unexpected {:?}", other),
         }
+    }
+
+    #[test]
+    fn rejects_inconsistent_records_and_extensions() {
+        let hello = build_client_hello_for_test(Some("valid.example"));
+        let extensions = &hello[52..];
+        assert_eq!(
+            extract_sni(extensions),
+            HelloPeek::Sni("valid.example".into())
+        );
+
+        let mut duplicate = extensions.repeat(2);
+        assert_eq!(extract_sni(&duplicate), HelloPeek::Malformed);
+        duplicate.truncate(extensions.len());
+        duplicate.push(0);
+        assert_eq!(extract_sni(&duplicate), HelloPeek::Malformed);
+
+        let mut invalid_record = hello;
+        invalid_record[3..5].copy_from_slice(&16385u16.to_be_bytes());
+        assert!(matches!(
+            try_parse_sni(&invalid_record),
+            ParseProgress::Done(HelloPeek::Malformed)
+        ));
     }
 
     #[test]

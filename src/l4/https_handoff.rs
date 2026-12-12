@@ -1,6 +1,5 @@
 //! HTTPS handoff: loopback forward to the existing Pingora HTTPS listener.
 
-use crate::config::L4HttpsHandoff;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -21,13 +20,4 @@ pub async fn handoff_loopback(
         })??;
     let _ = upstream.set_nodelay(true);
     copy_bidirectional_idle(client, upstream, idle_timeout).await
-}
-
-pub fn ensure_supported(mode: L4HttpsHandoff) -> Result<(), String> {
-    match mode {
-        L4HttpsHandoff::Loopback => Ok(()),
-        L4HttpsHandoff::InProcess => {
-            Err("https_handoff in_process is not implemented; use loopback".to_string())
-        }
-    }
 }

@@ -1,6 +1,7 @@
 //! L4 SNI routing table.
 
 use crate::config::{FluxgateConfig, L4Config, L4DefaultAction, L4NonTlsAction};
+use crate::tls::{matches_single_level_wildcard, normalize_host};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -25,6 +26,8 @@ pub struct L4Router {
     pub hello_timeout_secs: u64,
     pub max_client_hello: usize,
     pub https_loopback: String,
+    pub https_connect_timeout_secs: u64,
+    pub https_idle_timeout_secs: u64,
     pub default_action: L4DefaultAction,
     pub non_tls: L4NonTlsAction,
     pub max_connections: u32,
@@ -54,7 +57,7 @@ impl L4Router {
             };
             rules_by_name.insert(rule.name.clone(), target.clone());
             for sni in &rule.server_names {
-                passthrough.insert(normalize(sni), target.clone());
+                passthrough.insert(super::client_hello::normalize_sni(sni), target.clone());
             }
         }
 
@@ -65,7 +68,7 @@ impl L4Router {
                 continue;
             }
             for h in &site.hosts {
-                let n = normalize(h);
+                let n = normalize_host(h);
                 if n.starts_with("*.") {
                     https_wildcards.push(n);
                 } else {
@@ -79,6 +82,8 @@ impl L4Router {
             hello_timeout_secs: l4.hello_timeout_secs,
             max_client_hello: l4.max_client_hello,
             https_loopback: l4.https_loopback.clone(),
+            https_connect_timeout_secs: l4.https_connect_timeout_secs,
+            https_idle_timeout_secs: l4.https_idle_timeout_secs,
             default_action: l4.default_action.clone(),
             non_tls: l4.non_tls.clone(),
             max_connections: l4.max_connections,
@@ -91,7 +96,7 @@ impl L4Router {
 
     pub fn decide_sni(&self, sni: Option<&str>) -> L4Decision {
         if let Some(raw) = sni {
-            let n = normalize(raw);
+            let n = super::client_hello::normalize_sni(raw);
             if let Some(t) = self.passthrough.get(&n) {
                 return L4Decision::Reality(t.clone());
             }
@@ -140,21 +145,6 @@ impl L4Router {
     }
 }
 
-fn normalize(host: &str) -> String {
-    host.trim().trim_end_matches('.').to_ascii_lowercase()
-}
-
-fn matches_single_level_wildcard(pattern: &str, host: &str) -> bool {
-    let Some(suffix) = pattern.strip_prefix("*.") else {
-        return false;
-    };
-    let dotted = format!(".{}", suffix);
-    let Some(prefix) = host.strip_suffix(&dotted) else {
-        return false;
-    };
-    !prefix.is_empty() && !prefix.contains('.')
-}
-
 /// Shared hot-reloadable router handle.
 pub type SharedL4Router = Arc<arc_swap::ArcSwap<L4Router>>;
 
@@ -175,6 +165,8 @@ mod tests {
                 max_client_hello: 16 * 1024,
                 https_handoff: L4HttpsHandoff::Loopback,
                 https_loopback: "127.0.0.1:8444".into(),
+                https_connect_timeout_secs: 2,
+                https_idle_timeout_secs: 3600,
                 default_action: L4DefaultAction::Https,
                 non_tls: L4NonTlsAction::Close,
                 max_connections: 100,

@@ -643,14 +643,17 @@ fn looks_like_plaintext_secret(val: &str) -> bool {
 }
 
 fn validate_l4(l4: &L4Config, config: &FluxgateConfig) -> Result<()> {
-    if l4.listen.trim().is_empty() {
-        return Err(FluxgateError::ConfigValidation(
-            "l4_split.listen cannot be empty".to_string(),
-        ));
-    }
+    use crate::l4::client_hello::{is_plausible_hostname, normalize_sni};
+    use crate::tls::{matches_single_level_wildcard, normalize_host};
+
     if l4.hello_timeout_secs == 0 {
         return Err(FluxgateError::ConfigValidation(
             "l4_split.hello_timeout must be >= 1s".to_string(),
+        ));
+    }
+    if l4.https_connect_timeout_secs == 0 || l4.https_idle_timeout_secs == 0 {
+        return Err(FluxgateError::ConfigValidation(
+            "l4_split HTTPS connect and idle timeouts must be >= 1s".to_string(),
         ));
     }
     if l4.max_client_hello < 512 || l4.max_client_hello > 64 * 1024 {
@@ -668,20 +671,22 @@ fn validate_l4(l4: &L4Config, config: &FluxgateConfig) -> Result<()> {
             "l4_split.https_handoff in_process is not implemented yet; use loopback".to_string(),
         ));
     }
-    if l4.https_loopback.trim().is_empty() {
+    let public_port = validate_l4_listen(&l4.listen)?;
+    let loopback = validate_loopback_addr("l4_split.https_loopback", &l4.https_loopback)?;
+    let http_port = config.global.http_port;
+    if public_port == http_port || loopback.port() == http_port || public_port == loopback.port() {
         return Err(FluxgateError::ConfigValidation(
-            "l4_split.https_loopback cannot be empty".to_string(),
+            "l4_split.listen, l4_split.https_loopback and http_port must use distinct ports"
+                .to_string(),
         ));
     }
-    validate_listen_addr("l4_split.listen", &l4.listen)?;
-    validate_listen_addr("l4_split.https_loopback", &l4.https_loopback)?;
 
     // Collect HTTPS site hosts for overlap checks
     let mut https_hosts: Vec<String> = Vec::new();
     for site in &config.sites {
         if site.tls.is_some() {
             for h in &site.hosts {
-                https_hosts.push(normalize_sni(h));
+                https_hosts.push(normalize_host(h));
             }
         }
     }
@@ -708,26 +713,26 @@ fn validate_l4(l4: &L4Config, config: &FluxgateConfig) -> Result<()> {
                 rule.name
             )));
         }
-        if rule.local.trim().is_empty() {
-            return Err(FluxgateError::ConfigValidation(format!(
-                "sni_passthrough '{}' local cannot be empty",
-                rule.name
-            )));
-        }
-        validate_upstream_addr(
+        let local = validate_loopback_addr(
             &format!("sni_passthrough '{}'.local", rule.name),
             &rule.local,
         )?;
-        if rule.connect_timeout_secs == 0 {
+        if [public_port, loopback.port(), http_port].contains(&local.port()) {
             return Err(FluxgateError::ConfigValidation(format!(
-                "sni_passthrough '{}' connect_timeout must be >= 1s",
+                "sni_passthrough '{}' local port conflicts with a Fluxgate listener",
+                rule.name
+            )));
+        }
+        if rule.connect_timeout_secs == 0 || rule.idle_timeout_secs == 0 {
+            return Err(FluxgateError::ConfigValidation(format!(
+                "sni_passthrough '{}' connect and idle timeouts must be >= 1s",
                 rule.name
             )));
         }
 
         for raw in &rule.server_names {
             let sni = normalize_sni(raw);
-            if sni.is_empty() || sni.contains('/') || sni.contains(' ') {
+            if !is_plausible_hostname(&sni) {
                 return Err(FluxgateError::ConfigValidation(format!(
                     "sni_passthrough '{}' has invalid server_name '{}'",
                     rule.name, raw
@@ -741,7 +746,7 @@ fn validate_l4(l4: &L4Config, config: &FluxgateConfig) -> Result<()> {
             }
             // Overlap with HTTPS hosts (exact or covered by single-level wildcard)
             for https in &https_hosts {
-                if sni_conflicts(&sni, https) {
+                if https == &sni || matches_single_level_wildcard(https, &sni) {
                     return Err(FluxgateError::ConfigValidation(format!(
                         "SNI '{}' in sni_passthrough '{}' overlaps HTTPS site host '{}'",
                         sni, rule.name, https
@@ -750,29 +755,11 @@ fn validate_l4(l4: &L4Config, config: &FluxgateConfig) -> Result<()> {
             }
         }
 
-        if let Some(ingress) = &rule.swarm_ingress {
-            validate_listen_addr(
-                &format!("sni_passthrough '{}'.swarm_ingress.listen", rule.name),
-                &ingress.listen,
-            )?;
-            tracing::warn!(
-                "sni_passthrough '{}': swarm_ingress is parsed but not implemented yet (single-node only)",
+        if rule.health.is_some() || rule.swarm_ingress.is_some() || rule.swarm_spillover.is_some() {
+            return Err(FluxgateError::ConfigValidation(format!(
+                "sni_passthrough '{}': health, swarm_ingress and swarm_spillover are unsupported in single-node mode",
                 rule.name
-            );
-        }
-        if let Some(spill) = &rule.swarm_spillover {
-            if spill.enabled {
-                tracing::warn!(
-                    "sni_passthrough '{}': swarm_spillover.enabled is ignored until swarm module lands",
-                    rule.name
-                );
-            }
-        }
-        if rule.health.is_some() {
-            tracing::warn!(
-                "sni_passthrough '{}': health probes are parsed but not active in this release",
-                rule.name
-            );
+            )));
         }
     }
 
@@ -785,107 +772,44 @@ fn validate_l4(l4: &L4Config, config: &FluxgateConfig) -> Result<()> {
                 )));
             }
         }
-        L4DefaultAction::Https => {
-            let any_tls = config.sites.iter().any(|s| s.tls.is_some());
-            if !any_tls {
-                tracing::warn!(
-                    "l4_split.default is https but no TLS sites are configured; HTTPS handoff will have no certificates"
-                );
-            }
-        }
-        L4DefaultAction::Close => {}
+        L4DefaultAction::Https | L4DefaultAction::Close => {}
     }
-
-    // Port conflict: public listen vs https_loopback must differ when both are concrete
-    if normalize_listen_key(&l4.listen) == normalize_listen_key(&l4.https_loopback) {
+    if (matches!(l4.default_action, L4DefaultAction::Https)
+        || matches!(l4.non_tls, L4NonTlsAction::Https))
+        && https_hosts.is_empty()
+    {
         return Err(FluxgateError::ConfigValidation(
-            "l4_split.listen and https_loopback must not be the same address".to_string(),
+            "l4_split HTTPS handoff requires a TLS site".to_string(),
         ));
     }
 
     Ok(())
 }
 
-fn normalize_sni(host: &str) -> String {
-    host.trim().trim_end_matches('.').to_ascii_lowercase()
-}
-
-fn sni_conflicts(passthrough: &str, https_host: &str) -> bool {
-    if passthrough == https_host {
-        return true;
-    }
-    // *.example.com covers foo.example.com
-    if let Some(suffix) = https_host.strip_prefix("*.") {
-        let dotted = format!(".{}", suffix);
-        if let Some(prefix) = passthrough.strip_suffix(&dotted) {
-            return !prefix.is_empty() && !prefix.contains('.');
-        }
-    }
-    if let Some(suffix) = passthrough.strip_prefix("*.") {
-        let dotted = format!(".{}", suffix);
-        if let Some(prefix) = https_host.strip_suffix(&dotted) {
-            return !prefix.is_empty() && !prefix.contains('.');
-        }
-    }
-    false
-}
-
-fn validate_listen_addr(field: &str, addr: &str) -> Result<()> {
-    let a = addr.trim();
-    if let Some(port) = a.strip_prefix(':') {
-        if port.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
-            return Err(FluxgateError::ConfigValidation(format!(
-                "Invalid {} '{}': bad port",
-                field, addr
-            )));
-        }
-        return Ok(());
-    }
-    // host:port or [ipv6]:port
-    if a.starts_with('[') {
-        let Some(end) = a.find(']') else {
-            return Err(FluxgateError::ConfigValidation(format!(
-                "Invalid {} '{}': malformed IPv6 listen address",
-                field, addr
-            )));
-        };
-        let rest = &a[end + 1..];
-        if !rest.starts_with(':') || rest[1..].parse::<u16>().ok().filter(|&p| p > 0).is_none() {
-            return Err(FluxgateError::ConfigValidation(format!(
-                "Invalid {} '{}': expected [ipv6]:port",
-                field, addr
-            )));
-        }
-        return Ok(());
-    }
-    let Some((host, port)) = a.rsplit_once(':') else {
-        return Err(FluxgateError::ConfigValidation(format!(
-            "Invalid {} '{}': expected host:port or :port",
-            field, addr
-        )));
+fn validate_l4_listen(addr: &str) -> Result<u16> {
+    let port = if let Ok(socket_addr) = addr.parse::<std::net::SocketAddr>() {
+        Some(socket_addr.port())
+    } else if let Some(port) = addr.strip_prefix(':') {
+        port.parse().ok()
+    } else {
+        addr.rsplit_once(':')
+            .filter(|(host, _)| crate::l4::client_hello::is_plausible_hostname(host))
+            .and_then(|(_, port)| port.parse().ok())
     };
-    if host.is_empty() || port.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
-        return Err(FluxgateError::ConfigValidation(format!(
-            "Invalid {} '{}'",
-            field, addr
-        )));
-    }
-    Ok(())
+    port.filter(|p| *p != 0).ok_or_else(|| {
+        FluxgateError::ConfigValidation(format!(
+            "Invalid l4_split.listen '{addr}': expected host:port, [ipv6]:port or :port"
+        ))
+    })
 }
 
-fn validate_upstream_addr(field: &str, addr: &str) -> Result<()> {
-    let a = addr.trim();
-    // Unix socket path (absolute) or host:port
-    if a.starts_with('/') {
-        return Ok(());
-    }
-    validate_listen_addr(field, a)
-}
-
-fn normalize_listen_key(addr: &str) -> String {
-    let a = addr.trim();
-    if let Some(port) = a.strip_prefix(':') {
-        return format!("*:{}", port);
-    }
-    a.to_string()
+fn validate_loopback_addr(field: &str, addr: &str) -> Result<std::net::SocketAddr> {
+    addr.parse::<std::net::SocketAddr>()
+        .ok()
+        .filter(|addr| addr.ip().is_loopback() && addr.port() != 0)
+        .ok_or_else(|| {
+            FluxgateError::ConfigValidation(format!(
+                "Invalid {field} '{addr}': expected a numeric loopback TCP address with a nonzero port"
+            ))
+        })
 }
