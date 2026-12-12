@@ -1,6 +1,6 @@
 [package]
 name = "fluxgate"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 authors = ["Fluxgate Team"]
 description = "Lightweight HTTP/HTTPS Reverse Proxy based on Pingora"
@@ -43,6 +43,7 @@ hex = "0.4"
 url = "2.5"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 libc = "0.2"
+socket2 = "0.6"
 opentelemetry = { version = "0.27", optional = true }
 opentelemetry_sdk = { version = "0.27", features = ["rt-tokio", "trace"], optional = true }
 opentelemetry-otlp = { version = "0.27", default-features = false, features = ["trace", "http-proto", "reqwest-client"], optional = true }

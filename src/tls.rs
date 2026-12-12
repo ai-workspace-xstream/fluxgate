@@ -325,7 +325,7 @@ fn normalize_domains(domains: &[String]) -> Vec<String> {
     out
 }
 
-fn normalize_host(host: &str) -> String {
+pub(crate) fn normalize_host(host: &str) -> String {
     let clean = host.trim().trim_end_matches('.');
     clean
         .split(':')
@@ -349,7 +349,7 @@ fn find_wildcard<'a>(entries: &'a [CertEntry], target: &str) -> Option<&'a CertE
     })
 }
 
-fn matches_single_level_wildcard(pattern: &str, host: &str) -> bool {
+pub(crate) fn matches_single_level_wildcard(pattern: &str, host: &str) -> bool {
     let Some(suffix) = pattern.strip_prefix("*.") else {
         return false;
     };

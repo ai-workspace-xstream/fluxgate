@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Application Git tags (for example `v0.2.1`) and the Helm chart version are maintained independently. The latest published chart on GHCR is **0.3.1** (`appVersion` `0.3.0`) and is not bound to the `v0.2.1` application/binary tag.
 
+## [0.2.2] - Unreleased
+
+### Added
+- **L4 SNI split on a shared public TCP port (typically 443)** via global `l4_split { ... }`.
+  Peeks TLS ClientHello SNI without modifying bytes; REALITY `server_names` are
+  byte-passthrough'd to a local Xray inbound; other SNIs are loopback-forwarded to
+  the existing Pingora HTTPS listener (Way B), preserving HTTP/2, ACME/dynamic
+  certs, 308 redirects, and `/split` XHTTP.
+- Modules: `src/l4/{client_hello,router,listener,pipe,https_handoff}.rs`.
+- Example drop-in: `examples/conf.d/l4-sni-split.example.conf`.
+- Docs: `docs/l4-sni-split.md`, `docs/l4-sni-split.zh-CN.md`.
+- Tests: ClientHello unit tests, config/routing tests, TCP peek integration test.
+
+### Notes
+- Swarm spillover / peer ingress / REALITY health probes are parsed but not active.
+- `https_handoff in_process` is rejected until Pingora in-process handoff is viable.
+- Without `l4_split`, behavior matches 0.2.1.
+
 ## [Unreleased]
 
 Changes merged to `main` after `[0.2.1]`. This section is not a formal `v0.3.0` application release; `Cargo.toml` on `main` remains `0.2.1`.

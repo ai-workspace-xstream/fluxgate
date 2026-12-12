@@ -3,6 +3,7 @@ pub mod cli;
 pub mod config;
 pub mod error;
 pub mod hybrid;
+pub mod l4;
 pub mod metrics;
 pub mod proxy;
 pub mod telemetry;

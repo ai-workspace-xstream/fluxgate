@@ -26,6 +26,10 @@ pub fn validate_config_with_options(config: &FluxgateConfig, opts: ValidateOptio
         validate_vault(vault, &mut vault_aliases, opts.strict_gitops)?;
     }
 
+    if let Some(l4) = &config.global.l4 {
+        validate_l4(l4, config)?;
+    }
+
     for site in &config.sites {
         validate_site(site, &vault_aliases, opts.strict_gitops)?;
     }
@@ -636,4 +640,176 @@ fn has_secret_markers(val: &str) -> bool {
 
 fn looks_like_plaintext_secret(val: &str) -> bool {
     looks_like_inline_pem(val) || has_secret_markers(val)
+}
+
+fn validate_l4(l4: &L4Config, config: &FluxgateConfig) -> Result<()> {
+    use crate::l4::client_hello::{is_plausible_hostname, normalize_sni};
+    use crate::tls::{matches_single_level_wildcard, normalize_host};
+
+    if l4.hello_timeout_secs == 0 {
+        return Err(FluxgateError::ConfigValidation(
+            "l4_split.hello_timeout must be >= 1s".to_string(),
+        ));
+    }
+    if l4.https_connect_timeout_secs == 0 || l4.https_idle_timeout_secs == 0 {
+        return Err(FluxgateError::ConfigValidation(
+            "l4_split HTTPS connect and idle timeouts must be >= 1s".to_string(),
+        ));
+    }
+    if l4.max_client_hello < 512 || l4.max_client_hello > 64 * 1024 {
+        return Err(FluxgateError::ConfigValidation(
+            "l4_split.max_client_hello must be between 512 and 64KiB".to_string(),
+        ));
+    }
+    if l4.max_connections == 0 {
+        return Err(FluxgateError::ConfigValidation(
+            "l4_split.max_connections must be >= 1".to_string(),
+        ));
+    }
+    if matches!(l4.https_handoff, L4HttpsHandoff::InProcess) {
+        return Err(FluxgateError::ConfigValidation(
+            "l4_split.https_handoff in_process is not implemented yet; use loopback".to_string(),
+        ));
+    }
+    let public_port = validate_l4_listen(&l4.listen)?;
+    let loopback = validate_loopback_addr("l4_split.https_loopback", &l4.https_loopback)?;
+    let http_port = config.global.http_port;
+    if public_port == http_port || loopback.port() == http_port || public_port == loopback.port() {
+        return Err(FluxgateError::ConfigValidation(
+            "l4_split.listen, l4_split.https_loopback and http_port must use distinct ports"
+                .to_string(),
+        ));
+    }
+
+    // Collect HTTPS site hosts for overlap checks
+    let mut https_hosts: Vec<String> = Vec::new();
+    for site in &config.sites {
+        if site.tls.is_some() {
+            for h in &site.hosts {
+                https_hosts.push(normalize_host(h));
+            }
+        }
+    }
+
+    let mut all_passthrough: HashSet<String> = HashSet::new();
+    let mut rule_names: HashSet<String> = HashSet::new();
+
+    for rule in &l4.rules {
+        if rule.name.trim().is_empty() || rule.name.chars().any(char::is_whitespace) {
+            return Err(FluxgateError::ConfigValidation(format!(
+                "Invalid sni_passthrough name '{}'",
+                rule.name
+            )));
+        }
+        if !rule_names.insert(rule.name.clone()) {
+            return Err(FluxgateError::ConfigValidation(format!(
+                "Duplicate sni_passthrough name '{}'",
+                rule.name
+            )));
+        }
+        if rule.server_names.is_empty() {
+            return Err(FluxgateError::ConfigValidation(format!(
+                "sni_passthrough '{}' has empty server_names",
+                rule.name
+            )));
+        }
+        let local = validate_loopback_addr(
+            &format!("sni_passthrough '{}'.local", rule.name),
+            &rule.local,
+        )?;
+        if [public_port, loopback.port(), http_port].contains(&local.port()) {
+            return Err(FluxgateError::ConfigValidation(format!(
+                "sni_passthrough '{}' local port conflicts with a Fluxgate listener",
+                rule.name
+            )));
+        }
+        if rule.connect_timeout_secs == 0 || rule.idle_timeout_secs == 0 {
+            return Err(FluxgateError::ConfigValidation(format!(
+                "sni_passthrough '{}' connect and idle timeouts must be >= 1s",
+                rule.name
+            )));
+        }
+
+        for raw in &rule.server_names {
+            let sni = normalize_sni(raw);
+            if !is_plausible_hostname(&sni) {
+                return Err(FluxgateError::ConfigValidation(format!(
+                    "sni_passthrough '{}' has invalid server_name '{}'",
+                    rule.name, raw
+                )));
+            }
+            if !all_passthrough.insert(sni.clone()) {
+                return Err(FluxgateError::ConfigValidation(format!(
+                    "Duplicate SNI '{}' across sni_passthrough rules",
+                    sni
+                )));
+            }
+            // Overlap with HTTPS hosts (exact or covered by single-level wildcard)
+            for https in &https_hosts {
+                if https == &sni || matches_single_level_wildcard(https, &sni) {
+                    return Err(FluxgateError::ConfigValidation(format!(
+                        "SNI '{}' in sni_passthrough '{}' overlaps HTTPS site host '{}'",
+                        sni, rule.name, https
+                    )));
+                }
+            }
+        }
+
+        if rule.health.is_some() || rule.swarm_ingress.is_some() || rule.swarm_spillover.is_some() {
+            return Err(FluxgateError::ConfigValidation(format!(
+                "sni_passthrough '{}': health, swarm_ingress and swarm_spillover are unsupported in single-node mode",
+                rule.name
+            )));
+        }
+    }
+
+    match &l4.default_action {
+        L4DefaultAction::Reality(name) => {
+            if !rule_names.contains(name) {
+                return Err(FluxgateError::ConfigValidation(format!(
+                    "l4_split.default reality '{}' does not match any sni_passthrough name",
+                    name
+                )));
+            }
+        }
+        L4DefaultAction::Https | L4DefaultAction::Close => {}
+    }
+    if (matches!(l4.default_action, L4DefaultAction::Https)
+        || matches!(l4.non_tls, L4NonTlsAction::Https))
+        && https_hosts.is_empty()
+    {
+        return Err(FluxgateError::ConfigValidation(
+            "l4_split HTTPS handoff requires a TLS site".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
+fn validate_l4_listen(addr: &str) -> Result<u16> {
+    let port = if let Ok(socket_addr) = addr.parse::<std::net::SocketAddr>() {
+        Some(socket_addr.port())
+    } else if let Some(port) = addr.strip_prefix(':') {
+        port.parse().ok()
+    } else {
+        addr.rsplit_once(':')
+            .filter(|(host, _)| crate::l4::client_hello::is_plausible_hostname(host))
+            .and_then(|(_, port)| port.parse().ok())
+    };
+    port.filter(|p| *p != 0).ok_or_else(|| {
+        FluxgateError::ConfigValidation(format!(
+            "Invalid l4_split.listen '{addr}': expected host:port, [ipv6]:port or :port"
+        ))
+    })
+}
+
+fn validate_loopback_addr(field: &str, addr: &str) -> Result<std::net::SocketAddr> {
+    addr.parse::<std::net::SocketAddr>()
+        .ok()
+        .filter(|addr| addr.ip().is_loopback() && addr.port() != 0)
+        .ok_or_else(|| {
+            FluxgateError::ConfigValidation(format!(
+                "Invalid {field} '{addr}': expected a numeric loopback TCP address with a nonzero port"
+            ))
+        })
 }
