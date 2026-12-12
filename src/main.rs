@@ -9,6 +9,8 @@ use fluxgate::config::{
     TlsConfig, ValidateOptions, DEFAULT_H2_CONNECTION_WINDOW_SIZE, DEFAULT_H2_STREAM_WINDOW_SIZE,
     DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_MAX_H2_STREAMS,
 };
+use fluxgate::l4::router::{shared_router, L4Router, SharedL4Router};
+use fluxgate::l4::L4AcceptService;
 use fluxgate::metrics::{CloudflareHyperdrivePoller, MetricsRegistry, MetricsService};
 use fluxgate::proxy::service::default_tcp_keepalive;
 use fluxgate::proxy::{CompiledRouter, FluxgateProxy};
@@ -124,6 +126,7 @@ struct ConfigReloadService {
     config_path: PathBuf,
     initial_hash: String,
     router: Arc<ArcSwap<CompiledRouter>>,
+    l4_router: Option<SharedL4Router>,
     cert_store: Arc<DynamicCertStore>,
     metrics: Option<Arc<MetricsRegistry>>,
 }
@@ -153,6 +156,22 @@ impl ConfigReloadService {
 
                 let new_router = CompiledRouter::compile(&new_cfg);
                 self.router.store(Arc::new(new_router));
+                if let Some(l4h) = &self.l4_router {
+                    if let Some(l4) = L4Router::compile(&new_cfg) {
+                        // listen / loopback changes require restart; only swap routing table fields
+                        let prev = l4h.load();
+                        if prev.listen != l4.listen || prev.https_loopback != l4.https_loopback {
+                            tracing::warn!(
+                                "L4 listen/https_loopback changed on reload; restart required to rebind (keeping old bind, applying new SNI table)"
+                            );
+                        }
+                        l4h.store(Arc::new(l4));
+                    } else {
+                        tracing::warn!(
+                            "Hot-reload removed l4_split; existing L4 listener keeps prior table until restart"
+                        );
+                    }
+                }
                 *last_hash = hash.clone();
                 if let Some(m) = &self.metrics {
                     m.record_config_reload(true, &hash, ts);
@@ -432,6 +451,15 @@ fn main() {
                             v.syncs.len()
                         );
                     }
+                    if let Some(l4) = &cfg.global.l4 {
+                        println!(
+                            "  l4_split: listen={}, handoff={:?}, loopback={}, rules={}",
+                            l4.listen,
+                            l4.https_handoff,
+                            l4.https_loopback,
+                            l4.rules.len()
+                        );
+                    }
                     for (idx, site) in cfg.sites.iter().enumerate() {
                         println!(
                             "  [{}] hosts={} tls={}",
@@ -571,17 +599,40 @@ fn main() {
                 server.add_service(acme_svc);
             }
 
+            let l4_shared: Option<SharedL4Router> = cfg
+                .global
+                .l4
+                .as_ref()
+                .map(|l4| shared_router(L4Router::from_l4(l4, &cfg)));
+
             let reload_svc = background_service(
                 "Fluxgate SIGHUP & GitOps Reloader",
                 ConfigReloadService {
                     config_path: config.clone(),
                     initial_hash,
                     router: router.clone(),
+                    l4_router: l4_shared.clone(),
                     cert_store: cert_store.clone(),
                     metrics: metrics_registry.clone(),
                 },
             );
             server.add_service(reload_svc);
+
+            if let (Some(l4_cfg), Some(l4_router)) = (cfg.global.l4.as_ref(), l4_shared.clone()) {
+                let l4_svc = background_service(
+                    "Fluxgate L4 SNI Split",
+                    L4AcceptService {
+                        router: l4_router,
+                        https_handoff: l4_cfg.https_handoff,
+                    },
+                );
+                server.add_service(l4_svc);
+                tracing::info!(
+                    "L4 SNI split enabled: public listen {}, HTTPS loopback {}",
+                    l4_cfg.listen,
+                    l4_cfg.https_loopback
+                );
+            }
 
             let proxy = FluxgateProxy::new(router, https_enabled, metrics_registry)
                 .with_secret_store(secret_store);
@@ -614,7 +665,7 @@ fn main() {
             service.add_tcp_with_settings(&http_v6, tcp_opt_v6.clone());
             tracing::info!("Listening HTTP on {} and {}", http_v4, http_v6);
 
-            // Bind HTTPS port if TLS is configured
+            // Bind HTTPS: public https_port normally, or loopback only when L4 SNI split owns 443.
             if https_enabled {
                 let tls_v4 = build_dynamic_tls_settings(cert_store.clone()).unwrap_or_else(|e| {
                     eprintln!("TLS configuration error: {}", e);
@@ -625,11 +676,21 @@ fn main() {
                     process::exit(1);
                 });
 
-                let https_v4 = format!("0.0.0.0:{}", cfg.global.https_port);
-                let https_v6 = format!("[::]:{}", cfg.global.https_port);
-                service.add_tls_with_settings(&https_v4, Some(tcp_opt_v4), tls_v4);
-                service.add_tls_with_settings(&https_v6, Some(tcp_opt_v6), tls_v6);
-                tracing::info!("Listening HTTPS (H2/H1.1) on {} and {}", https_v4, https_v6);
+                if let Some(l4) = &cfg.global.l4 {
+                    // Way B: Pingora HTTPS terminates on loopback; L4 forwards matching SNI here.
+                    service.add_tls_with_settings(&l4.https_loopback, Some(tcp_opt_v4), tls_v4);
+                    tracing::info!(
+                        "Listening HTTPS (H2/H1.1) on loopback {} (L4 handoff)",
+                        l4.https_loopback
+                    );
+                    let _ = tls_v6; // dual-stack public bind not used for loopback handoff
+                } else {
+                    let https_v4 = format!("0.0.0.0:{}", cfg.global.https_port);
+                    let https_v6 = format!("[::]:{}", cfg.global.https_port);
+                    service.add_tls_with_settings(&https_v4, Some(tcp_opt_v4), tls_v4);
+                    service.add_tls_with_settings(&https_v6, Some(tcp_opt_v6), tls_v6);
+                    tracing::info!("Listening HTTPS (H2/H1.1) on {} and {}", https_v4, https_v6);
+                }
             }
 
             server.add_service(service);

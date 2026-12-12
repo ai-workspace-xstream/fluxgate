@@ -231,6 +231,17 @@ impl Parser {
                     }
                     global.metrics_addr = Some(addr);
                 }
+                "l4_split" => {
+                    if global.l4.is_some() {
+                        return Err(FluxgateError::ConfigSyntax {
+                            file: tok.file.clone(),
+                            line: tok.line,
+                            msg: "Duplicate l4_split block".to_string(),
+                        });
+                    }
+                    cursor.expect(TokenKind::OpenBrace, "open brace '{' for l4_split")?;
+                    global.l4 = Some(self.parse_l4_split(cursor, &tok)?);
+                }
                 "vault" => {
                     cursor.expect(TokenKind::OpenBrace, "open brace '{' for vault block")?;
                     global.vault = Some(self.parse_vault_block(cursor, &tok)?);
@@ -250,6 +261,460 @@ impl Parser {
             file: tok.file.clone(),
             line: tok.line,
             msg: "Unclosed global block, expected '}'".to_string(),
+        })
+    }
+
+    fn parse_l4_split(&self, cursor: &mut TokenCursor, start: &Token) -> Result<L4Config> {
+        let mut cfg = L4Config::default();
+        while let Some(kind) = cursor.peek_kind() {
+            if *kind == TokenKind::CloseBrace {
+                cursor.next();
+                if cfg.rules.is_empty() {
+                    return Err(FluxgateError::ConfigSyntax {
+                        file: start.file.clone(),
+                        line: start.line,
+                        msg: "l4_split requires at least one sni_passthrough rule".to_string(),
+                    });
+                }
+                return Ok(cfg);
+            }
+            if *kind == TokenKind::Newline {
+                cursor.next();
+                continue;
+            }
+            let tok = cursor.next().unwrap();
+            let directive = tok.kind_word();
+            match directive.as_str() {
+                "listen" => {
+                    cfg.listen = cursor.expect_word("l4_split listen address")?.kind_word();
+                }
+                "hello_timeout" => {
+                    let val_tok = cursor.expect_word("hello_timeout duration")?;
+                    cfg.hello_timeout_secs = parse_duration_secs(&val_tok)?;
+                }
+                "max_client_hello" => {
+                    let val_tok = cursor.expect_word("max_client_hello size")?;
+                    cfg.max_client_hello = parse_byte_size_u32(&val_tok)? as usize;
+                }
+                "https_handoff" => {
+                    let raw = cursor.expect_word("https_handoff mode")?.kind_word();
+                    cfg.https_handoff = match raw.as_str() {
+                        "loopback" => L4HttpsHandoff::Loopback,
+                        "in_process" => L4HttpsHandoff::InProcess,
+                        other => {
+                            return Err(FluxgateError::ConfigSyntax {
+                                file: tok.file,
+                                line: tok.line,
+                                msg: format!(
+                                    "Invalid https_handoff '{}', expected loopback|in_process",
+                                    other
+                                ),
+                            });
+                        }
+                    };
+                }
+                "https_loopback" => {
+                    cfg.https_loopback = cursor.expect_word("https_loopback address")?.kind_word();
+                }
+                "default" => {
+                    let mode = cursor.expect_word("default action")?.kind_word();
+                    cfg.default_action = match mode.as_str() {
+                        "https" => L4DefaultAction::Https,
+                        "close" => L4DefaultAction::Close,
+                        "reality" => {
+                            let name = cursor.expect_word("reality rule name")?.kind_word();
+                            L4DefaultAction::Reality(name)
+                        }
+                        other => {
+                            return Err(FluxgateError::ConfigSyntax {
+                                file: tok.file,
+                                line: tok.line,
+                                msg: format!(
+                                    "Invalid default '{}', expected https|close|reality <name>",
+                                    other
+                                ),
+                            });
+                        }
+                    };
+                }
+                "non_tls" => {
+                    let mode = cursor.expect_word("non_tls action")?.kind_word();
+                    cfg.non_tls = match mode.as_str() {
+                        "close" => L4NonTlsAction::Close,
+                        "https" => L4NonTlsAction::Https,
+                        other => {
+                            return Err(FluxgateError::ConfigSyntax {
+                                file: tok.file,
+                                line: tok.line,
+                                msg: format!("Invalid non_tls '{}', expected close|https", other),
+                            });
+                        }
+                    };
+                }
+                "max_connections" => {
+                    let raw = cursor.expect_word("max_connections")?.kind_word();
+                    cfg.max_connections =
+                        raw.parse::<u32>()
+                            .map_err(|_| FluxgateError::ConfigSyntax {
+                                file: tok.file.clone(),
+                                line: tok.line,
+                                msg: format!("Invalid max_connections '{}'", raw),
+                            })?;
+                }
+                "sni_passthrough" => {
+                    let name = cursor.expect_word("sni_passthrough rule name")?.kind_word();
+                    cursor.expect(TokenKind::OpenBrace, "open brace '{' for sni_passthrough")?;
+                    cfg.rules
+                        .push(self.parse_sni_passthrough(cursor, &tok, name)?);
+                }
+                other => {
+                    return Err(FluxgateError::ConfigSyntax {
+                        file: tok.file,
+                        line: tok.line,
+                        msg: format!("Unrecognized l4_split directive '{}'", other),
+                    });
+                }
+            }
+        }
+        Err(FluxgateError::ConfigSyntax {
+            file: start.file.clone(),
+            line: start.line,
+            msg: "Unclosed l4_split block, expected '}'".to_string(),
+        })
+    }
+
+    fn parse_sni_passthrough(
+        &self,
+        cursor: &mut TokenCursor,
+        start: &Token,
+        name: String,
+    ) -> Result<L4SniPassthroughRule> {
+        let mut rule = L4SniPassthroughRule {
+            name,
+            server_names: Vec::new(),
+            local: String::new(),
+            connect_timeout_secs: 2,
+            idle_timeout_secs: 3600,
+            health: None,
+            swarm_ingress: None,
+            swarm_spillover: None,
+        };
+        while let Some(kind) = cursor.peek_kind() {
+            if *kind == TokenKind::CloseBrace {
+                cursor.next();
+                if rule.server_names.is_empty() {
+                    return Err(FluxgateError::ConfigSyntax {
+                        file: start.file.clone(),
+                        line: start.line,
+                        msg: format!("sni_passthrough '{}' requires server_names", rule.name),
+                    });
+                }
+                if rule.local.is_empty() {
+                    return Err(FluxgateError::ConfigSyntax {
+                        file: start.file.clone(),
+                        line: start.line,
+                        msg: format!("sni_passthrough '{}' requires local", rule.name),
+                    });
+                }
+                return Ok(rule);
+            }
+            if *kind == TokenKind::Newline {
+                cursor.next();
+                continue;
+            }
+            let tok = cursor.next().unwrap();
+            let directive = tok.kind_word();
+            match directive.as_str() {
+                "server_names" => {
+                    if cursor.peek_kind() == Some(&TokenKind::OpenBrace) {
+                        cursor.next();
+                        while let Some(k) = cursor.peek_kind() {
+                            if *k == TokenKind::CloseBrace {
+                                cursor.next();
+                                break;
+                            }
+                            if *k == TokenKind::Newline {
+                                cursor.next();
+                                continue;
+                            }
+                            if let TokenKind::Word(w) = k {
+                                rule.server_names.push(w.clone());
+                                cursor.next();
+                            } else {
+                                cursor.next();
+                            }
+                        }
+                    } else {
+                        // Inline list until a known next directive or end-of-line block keyword.
+                        const STOP: &[&str] = &[
+                            "local",
+                            "connect_timeout",
+                            "idle_timeout",
+                            "health",
+                            "swarm_ingress",
+                            "swarm_spillover",
+                        ];
+                        while let Some(TokenKind::Word(w)) = cursor.peek_kind() {
+                            if STOP.contains(&w.as_str()) {
+                                break;
+                            }
+                            rule.server_names.push(cursor.next().unwrap().kind_word());
+                        }
+                    }
+                }
+                "local" => {
+                    rule.local = cursor.expect_word("local upstream address")?.kind_word();
+                }
+                "connect_timeout" => {
+                    let val_tok = cursor.expect_word("connect_timeout")?;
+                    rule.connect_timeout_secs = parse_duration_secs(&val_tok)?;
+                }
+                "idle_timeout" => {
+                    let val_tok = cursor.expect_word("idle_timeout")?;
+                    rule.idle_timeout_secs = parse_duration_secs(&val_tok)?;
+                }
+                "health" => {
+                    cursor.expect(TokenKind::OpenBrace, "open brace '{' for health")?;
+                    rule.health = Some(self.parse_l4_health(cursor, &tok)?);
+                }
+                "swarm_ingress" => {
+                    cursor.expect(TokenKind::OpenBrace, "open brace '{' for swarm_ingress")?;
+                    rule.swarm_ingress = Some(self.parse_l4_swarm_ingress(cursor, &tok)?);
+                }
+                "swarm_spillover" => {
+                    cursor.expect(TokenKind::OpenBrace, "open brace '{' for swarm_spillover")?;
+                    rule.swarm_spillover = Some(self.parse_l4_swarm_spillover(cursor, &tok)?);
+                }
+                other => {
+                    return Err(FluxgateError::ConfigSyntax {
+                        file: tok.file,
+                        line: tok.line,
+                        msg: format!("Unrecognized sni_passthrough directive '{}'", other),
+                    });
+                }
+            }
+        }
+        Err(FluxgateError::ConfigSyntax {
+            file: start.file.clone(),
+            line: start.line,
+            msg: "Unclosed sni_passthrough block, expected '}'".to_string(),
+        })
+    }
+
+    fn parse_l4_health(&self, cursor: &mut TokenCursor, start: &Token) -> Result<L4HealthConfig> {
+        let mut health = L4HealthConfig::default();
+        while let Some(kind) = cursor.peek_kind() {
+            if *kind == TokenKind::CloseBrace {
+                cursor.next();
+                return Ok(health);
+            }
+            if *kind == TokenKind::Newline {
+                cursor.next();
+                continue;
+            }
+            let tok = cursor.next().unwrap();
+            match tok.kind_word().as_str() {
+                "tcp" => {
+                    // tcp interval 10s timeout 3s
+                    while let Some(TokenKind::Word(_)) = cursor.peek_kind() {
+                        let key = cursor.next().unwrap().kind_word();
+                        match key.as_str() {
+                            "interval" => {
+                                let val_tok = cursor.expect_word("tcp interval")?;
+                                health.tcp_interval_secs = parse_duration_secs(&val_tok)?;
+                            }
+                            "timeout" => {
+                                let val_tok = cursor.expect_word("tcp timeout")?;
+                                health.tcp_timeout_secs = parse_duration_secs(&val_tok)?;
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                "xray_probe" => {
+                    // xray_probe socks5 127.0.0.1:10999 url https://... interval 30s timeout 5s
+                    while let Some(TokenKind::Word(_)) = cursor.peek_kind() {
+                        let key = cursor.next().unwrap().kind_word();
+                        match key.as_str() {
+                            "socks5" => {
+                                health.xray_probe_socks5 =
+                                    Some(cursor.expect_word("socks5 addr")?.kind_word());
+                            }
+                            "url" => {
+                                health.xray_probe_url =
+                                    Some(cursor.expect_word("probe url")?.kind_word());
+                            }
+                            "interval" => {
+                                let val_tok = cursor.expect_word("probe interval")?;
+                                health.xray_probe_interval_secs = parse_duration_secs(&val_tok)?;
+                            }
+                            "timeout" => {
+                                let val_tok = cursor.expect_word("probe timeout")?;
+                                health.xray_probe_timeout_secs = parse_duration_secs(&val_tok)?;
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                "fail_threshold" => {
+                    let raw = cursor.expect_word("fail_threshold")?.kind_word();
+                    health.fail_threshold =
+                        raw.parse::<u32>()
+                            .map_err(|_| FluxgateError::ConfigSyntax {
+                                file: tok.file.clone(),
+                                line: tok.line,
+                                msg: format!("Invalid fail_threshold '{}'", raw),
+                            })?;
+                }
+                other => {
+                    return Err(FluxgateError::ConfigSyntax {
+                        file: tok.file,
+                        line: tok.line,
+                        msg: format!("Unrecognized health directive '{}'", other),
+                    });
+                }
+            }
+        }
+        Err(FluxgateError::ConfigSyntax {
+            file: start.file.clone(),
+            line: start.line,
+            msg: "Unclosed health block, expected '}'".to_string(),
+        })
+    }
+
+    fn parse_l4_swarm_ingress(
+        &self,
+        cursor: &mut TokenCursor,
+        start: &Token,
+    ) -> Result<L4SwarmIngressConfig> {
+        let mut listen = String::new();
+        let mut allow_peers = Vec::new();
+        let mut proxy_protocol = false;
+        while let Some(kind) = cursor.peek_kind() {
+            if *kind == TokenKind::CloseBrace {
+                cursor.next();
+                if listen.is_empty() {
+                    return Err(FluxgateError::ConfigSyntax {
+                        file: start.file.clone(),
+                        line: start.line,
+                        msg: "swarm_ingress requires listen".to_string(),
+                    });
+                }
+                return Ok(L4SwarmIngressConfig {
+                    listen,
+                    allow_peers,
+                    proxy_protocol,
+                });
+            }
+            if *kind == TokenKind::Newline {
+                cursor.next();
+                continue;
+            }
+            let tok = cursor.next().unwrap();
+            match tok.kind_word().as_str() {
+                "listen" => {
+                    listen = cursor.expect_word("swarm_ingress listen")?.kind_word();
+                }
+                "allow_peers" => {
+                    while let Some(TokenKind::Word(_)) = cursor.peek_kind() {
+                        allow_peers.push(cursor.next().unwrap().kind_word());
+                    }
+                }
+                "proxy_protocol" => {
+                    let raw = cursor.expect_word("proxy_protocol on|off")?.kind_word();
+                    proxy_protocol = match raw.as_str() {
+                        "on" | "true" | "1" => true,
+                        "off" | "false" | "0" => false,
+                        other => {
+                            return Err(FluxgateError::ConfigSyntax {
+                                file: tok.file,
+                                line: tok.line,
+                                msg: format!("Invalid proxy_protocol '{}', expected on|off", other),
+                            });
+                        }
+                    };
+                }
+                other => {
+                    return Err(FluxgateError::ConfigSyntax {
+                        file: tok.file,
+                        line: tok.line,
+                        msg: format!("Unrecognized swarm_ingress directive '{}'", other),
+                    });
+                }
+            }
+        }
+        Err(FluxgateError::ConfigSyntax {
+            file: start.file.clone(),
+            line: start.line,
+            msg: "Unclosed swarm_ingress block, expected '}'".to_string(),
+        })
+    }
+
+    fn parse_l4_swarm_spillover(
+        &self,
+        cursor: &mut TokenCursor,
+        start: &Token,
+    ) -> Result<L4SwarmSpilloverConfig> {
+        let mut cfg = L4SwarmSpilloverConfig::default();
+        while let Some(kind) = cursor.peek_kind() {
+            if *kind == TokenKind::CloseBrace {
+                cursor.next();
+                return Ok(cfg);
+            }
+            if *kind == TokenKind::Newline {
+                cursor.next();
+                continue;
+            }
+            let tok = cursor.next().unwrap();
+            match tok.kind_word().as_str() {
+                "enabled" => {
+                    let raw = cursor.expect_word("enabled true|false")?.kind_word();
+                    cfg.enabled = match raw.as_str() {
+                        "true" | "on" | "1" => true,
+                        "false" | "off" | "0" => false,
+                        other => {
+                            return Err(FluxgateError::ConfigSyntax {
+                                file: tok.file,
+                                line: tok.line,
+                                msg: format!("Invalid enabled '{}'", other),
+                            });
+                        }
+                    };
+                }
+                "peer_port" => {
+                    let raw = cursor.expect_word("peer_port")?.kind_word();
+                    cfg.peer_port =
+                        raw.parse::<u16>().ok().filter(|&p| p > 0).ok_or_else(|| {
+                            FluxgateError::ConfigSyntax {
+                                file: tok.file.clone(),
+                                line: tok.line,
+                                msg: format!("Invalid peer_port '{}'", raw),
+                            }
+                        })?;
+                }
+                "retry_other_peer" => {
+                    let raw = cursor.expect_word("retry_other_peer")?.kind_word();
+                    cfg.retry_other_peer =
+                        raw.parse::<u32>()
+                            .map_err(|_| FluxgateError::ConfigSyntax {
+                                file: tok.file.clone(),
+                                line: tok.line,
+                                msg: format!("Invalid retry_other_peer '{}'", raw),
+                            })?;
+                }
+                other => {
+                    return Err(FluxgateError::ConfigSyntax {
+                        file: tok.file,
+                        line: tok.line,
+                        msg: format!("Unrecognized swarm_spillover directive '{}'", other),
+                    });
+                }
+            }
+        }
+        Err(FluxgateError::ConfigSyntax {
+            file: start.file.clone(),
+            line: start.line,
+            msg: "Unclosed swarm_spillover block, expected '}'".to_string(),
         })
     }
 

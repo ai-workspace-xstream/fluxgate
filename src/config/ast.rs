@@ -20,6 +20,10 @@ pub struct GlobalConfig {
     pub https_port: u16,
     pub metrics_addr: Option<String>,
     pub vault: Option<VaultConfig>,
+    /// Optional L4 SNI split on a shared public TCP port (typically 443).
+    /// When set, FluxGate peeks ClientHello SNI and either byte-passthroughs
+    /// to a local REALITY inbound or hands the connection to HTTPS termination.
+    pub l4: Option<L4Config>,
 }
 
 impl Default for GlobalConfig {
@@ -31,6 +35,7 @@ impl Default for GlobalConfig {
             https_port: 443,
             metrics_addr: None,
             vault: None,
+            l4: None,
         }
     }
 }
@@ -257,4 +262,123 @@ impl Default for TransportConfig {
 pub struct RespondConfig {
     pub body: String,
     pub status: u16,
+}
+
+// --- L4 SNI split (shared 443 passthrough) ---------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum L4HttpsHandoff {
+    /// Forward the raw TCP stream to a loopback HTTPS listener (Pingora).
+    #[default]
+    Loopback,
+    /// Reserved: in-process TLS termination via Pingora callbacks.
+    /// Not implemented in this release; rejected at validate time.
+    InProcess,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum L4DefaultAction {
+    #[default]
+    Https,
+    Reality(String),
+    Close,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum L4NonTlsAction {
+    #[default]
+    Close,
+    Https,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct L4HealthConfig {
+    pub tcp_interval_secs: u64,
+    pub tcp_timeout_secs: u64,
+    pub xray_probe_socks5: Option<String>,
+    pub xray_probe_url: Option<String>,
+    pub xray_probe_interval_secs: u64,
+    pub xray_probe_timeout_secs: u64,
+    pub fail_threshold: u32,
+}
+
+impl Default for L4HealthConfig {
+    fn default() -> Self {
+        Self {
+            tcp_interval_secs: 10,
+            tcp_timeout_secs: 3,
+            xray_probe_socks5: None,
+            xray_probe_url: None,
+            xray_probe_interval_secs: 30,
+            xray_probe_timeout_secs: 5,
+            fail_threshold: 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct L4SwarmIngressConfig {
+    pub listen: String,
+    pub allow_peers: Vec<String>,
+    pub proxy_protocol: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct L4SwarmSpilloverConfig {
+    pub enabled: bool,
+    pub peer_port: u16,
+    pub retry_other_peer: u32,
+}
+
+impl Default for L4SwarmSpilloverConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            peer_port: 9443,
+            retry_other_peer: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct L4SniPassthroughRule {
+    pub name: String,
+    pub server_names: Vec<String>,
+    pub local: String,
+    pub connect_timeout_secs: u64,
+    pub idle_timeout_secs: u64,
+    pub health: Option<L4HealthConfig>,
+    pub swarm_ingress: Option<L4SwarmIngressConfig>,
+    pub swarm_spillover: Option<L4SwarmSpilloverConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct L4Config {
+    /// Public listen address for the L4 accept loop, e.g. ":443" or "0.0.0.0:443".
+    pub listen: String,
+    pub hello_timeout_secs: u64,
+    pub max_client_hello: usize,
+    pub https_handoff: L4HttpsHandoff,
+    /// Loopback address where Pingora HTTPS listens when handoff is Loopback.
+    pub https_loopback: String,
+    pub default_action: L4DefaultAction,
+    pub non_tls: L4NonTlsAction,
+    pub max_connections: u32,
+    pub rules: Vec<L4SniPassthroughRule>,
+}
+
+impl Default for L4Config {
+    fn default() -> Self {
+        Self {
+            listen: ":443".to_string(),
+            hello_timeout_secs: 3,
+            max_client_hello: 16 * 1024,
+            https_handoff: L4HttpsHandoff::Loopback,
+            https_loopback: "127.0.0.1:8444".to_string(),
+            default_action: L4DefaultAction::Https,
+            non_tls: L4NonTlsAction::Close,
+            max_connections: 20000,
+            rules: Vec::new(),
+        }
+    }
 }
